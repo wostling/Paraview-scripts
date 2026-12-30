@@ -1,8 +1,8 @@
 # ParaView macro: difference between two runs on a slice plane you can drag
 #
 # How to use
-#   1. Open both runs. The volume results are needed (velocity and pressure in the
-#      air), not only the car surfaces. Click Apply on both.
+#   1. Open both runs. The volume results are needed (arrays in the air), not
+#      only the car surfaces. Click Apply on both.
 #   2. In the Pipeline Browser, select both runs (Ctrl+click) and run this macro.
 #      The one opened first is the baseline. If exactly two files are open, you do
 #      not need to select anything.
@@ -11,13 +11,14 @@
 #      and Normal, or use the X/Y/Z Normal buttons. Then click Apply.
 #      Turn on Auto Apply (toolbar) to update each time you let go of the plane.
 #      Other settings in the same panel:
-#        Quantity      what to subtract. "Other array" offers any array in the files.
+#        Baseline Array, New Array   what to subtract: any array in each run's file.
+#                      The two names may differ.
+#        Component     for vectors such as velocity: Magnitude, X, Y or Z
 #        Swap Runs     subtract the other way round
-#        Region        only around the car, or the whole domain
-#        Margin        how far past the car the region goes, in mesh units
-#        Resolution    sample points along the longer side of the slice
-#        Freestream Speed   for Cp and Cpt. 0 reads it from each run's inlet.
-#        Density       for Cp and Cpt
+#        Margin        how far past the car the slice reaches, in mesh units. There
+#                      is one extra car length behind the car, for the wake.
+#        Resolution    sample points along the longer side of the slice. Higher is
+#                      sharper and slower.
 #        Colormap, Custom Color Range   set a range to compare several slices.
 #                      Otherwise the colors rescale for each slice.
 #
@@ -35,9 +36,9 @@
 # Method
 #   Each run's volume is cut by the plane, and both cuts are interpolated linearly
 #   onto one regular grid, so the meshes do not have to match.
-#   Cp  = p / (0.5 rho Vinf^2)       Cpt = (p + 0.5 rho V^2) / (0.5 rho Vinf^2)
-#   Vorticity and Q-criterion come from the 3D velocity gradients of the volume cells
-#   around the plane, not from the flat slice.
+#   Nothing else is calculated: the arrays are used as they are in the files. To
+#   compare something the files lack, add it to both runs first (Calculator or
+#   Gradient filter), then select those two results instead of the files.
 
 import os
 import tempfile
@@ -46,34 +47,20 @@ import paraview.simple
 from paraview.simple import *
 
 # ------------------------------------------------- settings for new plots ---
-PRESSURE = 'pressure'              # scalar, gauge pressure
-VELOCITY = 'velocity'              # vector
-
-QUANTITY = 'Total pressure (Cpt)'  # one of the names in QUANTITIES below
-FREESTREAM_SPEED = 0.0             # m/s, 0 = read it from each run's inlet
-DENSITY = 1.225                    # kg/m3
+BASELINE_ARRAY = 'pressure'        # starting choices. If a run lacks the array, the
+NEW_ARRAY = 'pressure'             # first one in its list is used.
+COMPONENT = 'Magnitude'            # for vectors: 'Magnitude', 'X', 'Y' or 'Z'
 COLORMAP = 'Cool to Warm'          # one of the names in COLORMAPS below
 
 FLOW_X = 1                         # +1: air flows toward +X (nose points to -X)
                                    # -1: air flows toward -X (nose points to +X)
 # ------------------------------------------------------------------------------
 
-# Same order as the menus in the filter: name, legend text
-QUANTITIES = [('Total pressure (Cpt)', 'Cpt'),
-              ('Static pressure (Cp)', 'Cp'),
-              ('Speed', 'speed [m/s]'),
-              ('Velocity X', 'velocity X [m/s]'),
-              ('Velocity Y', 'velocity Y [m/s]'),
-              ('Velocity Z', 'velocity Z [m/s]'),
-              ('Vorticity X', 'vorticity X [1/s]'),
-              ('Vorticity Y', 'vorticity Y [1/s]'),
-              ('Vorticity Z', 'vorticity Z [1/s]'),
-              ('Vorticity magnitude', 'vorticity magnitude [1/s]'),
-              ('Q-criterion', 'Q-criterion [1/s\u00b2]'),
-              ('Other array', None)]
+# Same order as the menus in the filter
+COMPONENTS = ['Magnitude', 'X', 'Y', 'Z']
 COLORMAPS = ['Cool to Warm', 'Viridis', 'Plasma', 'Turbo', 'Jet', 'Rainbow Uniform',
              'Black-Body Radiation', 'Grayscale']
-NEW_COLOR, BASE_COLOR = [0.0, 0.0, 0.0], [0.0, 0.6, 0.25]
+NEW_COLOR, BASE_COLOR = [0.85, 0.0, 0.85], [0.0, 0.7, 0.3]     # outlines
 
 # The filter behind the plot. The macro hands it to ParaView as a plugin, which is
 # what puts its settings and the plane in the Properties panel.
@@ -88,16 +75,8 @@ from vtkmodules.vtkCommonDataModel import (vtkCellArray, vtkCellTypes, vtkDataOb
 from vtkmodules.vtkFiltersCore import (vtkAppendFilter, vtkAppendPolyData,
                                        vtkCellDataToPointData, vtkCleanPolyData,
                                        vtkFeatureEdges, vtkPlaneCutter, vtkTriangleFilter)
-from vtkmodules.vtkFiltersGeneral import vtkGradientFilter
 from vtkmodules.vtkFiltersGeometry import vtkDataSetSurfaceFilter
 from vtkmodules.util.numpy_support import vtk_to_numpy, numpy_to_vtk, numpy_to_vtkIdTypeArray
-try:
-    from vtkmodules.vtkFiltersCore import vtkExtractCells
-except ImportError:                    # where older versions keep it
-    from vtkmodules.vtkFiltersExtraction import vtkExtractCells
-
-CPT, CP, SPEED, VX, VY, VZ, WX, WY, WZ, WMAG, Q, OTHER = range(12)
-VORTICITY, Q_CRITERION = 'slice_delta_vorticity', 'slice_delta_q'
 
 
 def leaves(data):
@@ -171,8 +150,7 @@ class Run:
         self.low, self.high = box(self.volumes)
         self.car_blocks = [s for s in surfaces if self.on_car(s)]
         self.car = None
-        self.grids, self.cutters, self.near = {}, {}, {}
-        self.inlet = None
+        self.grids, self.cutters = {}, {}
 
     def on_car(self, block):
         """Leaves out the tunnel walls, inlet, outlet, symmetry plane and ground."""
@@ -224,69 +202,18 @@ class Run:
         self.grids[i, name] = bare
         return bare
 
-    def gradients(self, i, velocity, origin, normal):
-        """Vorticity and Q in volume block i, only for the cells near the plane.
-
-        A point's gradient is the average over the cells around it. Keeping every cell
-        that shares a point with a cut cell gives the same answer as the full volume.
-        """
-        plane = (velocity, tuple(origin), tuple(normal))
-        if self.near.get(i, (None,))[0] == plane:
-            return self.near[i][1]
-        grid = self.grid(i, velocity)
-        if grid is None:
-            return None
-        cells = grid.GetCells()
-        ids = vtk_to_numpy(cells.GetConnectivityArray())
-        first = vtk_to_numpy(cells.GetOffsetsArray())[:-1]
-        side = vtk_to_numpy(grid.GetPoints().GetData()) @ normal - origin @ normal
-        corner = side[ids]
-        crossed = ((np.minimum.reduceat(corner, first) <= 0)
-                   & (np.maximum.reduceat(corner, first) >= 0))
-        marked = np.zeros(len(side), bool)
-        size = np.diff(vtk_to_numpy(cells.GetOffsetsArray()))
-        marked[ids[np.repeat(crossed, size)]] = True
-        keep = np.flatnonzero(np.logical_or.reduceat(marked[ids], first))
-        extract = vtkExtractCells()
-        extract.SetInputData(grid)
-        extract.SetCellIds(keep.astype(np.int64), len(keep))
-        gradient = vtkGradientFilter()
-        gradient.SetInputConnection(extract.GetOutputPort())
-        gradient.SetInputArrayToProcess(0, 0, 0, vtkDataObject.FIELD_ASSOCIATION_POINTS,
-                                        velocity)
-        gradient.ComputeGradientOff()
-        gradient.ComputeVorticityOn()
-        gradient.ComputeQCriterionOn()
-        gradient.SetVorticityArrayName(VORTICITY)
-        gradient.SetQCriterionArrayName(Q_CRITERION)
-        gradient.Update()
-        self.near[i] = plane, gradient.GetOutput()
-        return self.near[i][1]
-
-    def cutter(self, i, names):
+    def cutter(self, i, name):
         """Cuts volume block i. Kept, so its search tree is built only once."""
-        key = i, tuple(names)
-        if key not in self.cutters:
-            grids = [self.grid(i, name) for name in names]
-            if any(g is None for g in grids):
-                self.cutters[key] = None
-            else:
-                joined = vtkUnstructuredGrid()
-                joined.CopyStructure(grids[0])
-                for g, name in zip(grids, names):
-                    joined.GetPointData().AddArray(g.GetPointData().GetArray(name))
-                self.cutters[key] = new_cutter(joined)
-        return self.cutters[key]
+        if (i, name) not in self.cutters:
+            grid = self.grid(i, name)
+            self.cutters[i, name] = None if grid is None else new_cutter(grid)
+        return self.cutters[i, name]
 
-    def cut(self, names, origin, normal):
-        """Triangles where the plane meets the volume, with the named point arrays."""
+    def cut(self, name, origin, normal):
+        """Triangles where the plane meets the volume, with one array on their points."""
         found, missing = [], 0
         for i in range(len(self.volumes)):
-            if names[0].startswith((VORTICITY, Q_CRITERION)):
-                near = self.gradients(i, names[0].split('|')[1], origin, normal)
-                cutter = new_cutter(near) if near is not None else None
-            else:
-                cutter = self.cutter(i, names)
+            cutter = self.cutter(i, name)
             if cutter is None:
                 missing += 1
                 continue
@@ -298,29 +225,8 @@ class Run:
                     found.append(triangles_only(piece))
         if missing:
             print('  WARNING: %d volume block(s) of the %s run lack %s and were skipped.'
-                  % (missing, self.label, ' or '.join(n.split('|')[-1] for n in names)))
+                  % (missing, self.label, name))
         return found
-
-    def speed_at_inlet(self, velocity, flow_x):
-        """Median speed on the upstream end of the domain."""
-        if self.inlet is None:
-            end = self.low[0] if flow_x > 0 else self.high[0]
-            near = 1e-4 * (self.high[0] - self.low[0])
-            speeds = []
-            for i, block in enumerate(self.volumes):
-                b = block.GetBounds()
-                if min(abs(b[0] - end), abs(b[1] - end)) > near:
-                    continue
-                grid = self.grid(i, velocity)
-                if grid is not None:
-                    x = vtk_to_numpy(grid.GetPoints().GetData())[:, 0]
-                    v = vtk_to_numpy(grid.GetPointData().GetArray(velocity))[abs(x - end) < near]
-                    speeds.append(np.linalg.norm(v.astype(float), axis=1))
-            self.inlet = float(np.median(np.concatenate(speeds))) if speeds else 0.0
-        if not self.inlet > 1e-3:
-            raise RuntimeError('Could not read the freestream speed of the %s run from its '
-                               'inlet. Type it into Freestream Speed.' % self.label)
-        return self.inlet
 
     def surface(self):
         if self.car is None:
@@ -351,10 +257,10 @@ def plane_axes(normal):
     return across, up
 
 
-def sample(pieces, names, start, spacing, shape, origin, across, up):
+def sample(pieces, name, start, spacing, shape, origin, across, up):
     """Linear interpolation from the cut triangles onto the grid. NaN = no air there."""
     nu, nv = shape
-    out = {}
+    out = None
     for piece in pieces:
         tri = vtk_to_numpy(piece.GetPolys().GetConnectivityArray()).reshape(-1, 3)
         xyz = vtk_to_numpy(piece.GetPoints().GetData()).astype(float) - origin
@@ -371,7 +277,10 @@ def sample(pieces, names, start, spacing, shape, origin, across, up):
         use = np.flatnonzero((ni * nj > 0) & (area != 0))
         if not len(use):
             continue
-        data = {name: values(piece.GetPointData(), name) for name in names}
+        d = values(piece.GetPointData(), name)
+        d = d.reshape(len(d), -1)
+        if out is None:
+            out = np.full((nu * nv, d.shape[1]), np.nan)
         ends = np.cumsum((ni * nj)[use])
         # In batches, to keep the memory use down
         for batch in np.split(use, np.searchsorted(ends, np.arange(4e6, ends[-1], 4e6))):
@@ -390,11 +299,7 @@ def sample(pieces, names, start, spacing, shape, origin, across, up):
             where = (i * nv + j)[inside]
             wa, wb, wc = wa[inside], wb[inside], wc[inside]
             a, b, c = a[inside], b[inside], c[inside]
-            for name, d in data.items():
-                d = d.reshape(len(d), -1)
-                if name not in out:
-                    out[name] = np.full((nu * nv, d.shape[1]), np.nan)
-                out[name][where] = wa[:, None] * d[a] + wb[:, None] * d[b] + wc[:, None] * d[c]
+            out[where] = wa[:, None] * d[a] + wb[:, None] * d[b] + wc[:, None] * d[c]
     return out
 
 
@@ -444,33 +349,27 @@ def named(data, name):
     return array
 
 
-# The Properties panel, from top to bottom. The last three are set by the macro.
+# The Properties panel, from top to bottom. The last one is set by the macro.
 PANEL = """
-        <IntVectorProperty name="Quantity" command="SetQuantity"
-                           number_of_elements="1" default_values="0">
-          <EnumerationDomain name="enum">
-            QUANTITY_ENTRIES
-          </EnumerationDomain>
-        </IntVectorProperty>
-        <StringVectorProperty name="OtherArray" label="Array" command="SetOtherArray"
+        <StringVectorProperty name="BaselineArray" label="Baseline Array"
+                              command="SetBaselineArray"
                               number_of_elements="1">
           <ArrayListDomain name="array_list" input_domain_name="none">
             <RequiredProperties><Property name="Input" function="Input"/></RequiredProperties>
           </ArrayListDomain>
-          <Hints><PropertyWidgetDecorator type="GenericDecorator" mode="visibility"
-                                          property="Quantity" value="11"/></Hints>
+        </StringVectorProperty>
+        <StringVectorProperty name="NewArray" label="New Array" command="SetNewArray"
+                              number_of_elements="1">
+          <ArrayListDomain name="array_list" input_domain_name="none">
+            <RequiredProperties><Property name="NewRun" function="Input"/></RequiredProperties>
+          </ArrayListDomain>
         </StringVectorProperty>
         <IntVectorProperty name="Component" command="SetComponent"
                            number_of_elements="1" default_values="0">
           <EnumerationDomain name="enum">
-            <Entry value="0" text="Magnitude"/>
-            <Entry value="1" text="X"/>
-            <Entry value="2" text="Y"/>
-            <Entry value="3" text="Z"/>
+            COMPONENT_ENTRIES
           </EnumerationDomain>
           <Documentation>Only used for vector arrays.</Documentation>
-          <Hints><PropertyWidgetDecorator type="GenericDecorator" mode="visibility"
-                                          property="Quantity" value="11"/></Hints>
         </IntVectorProperty>
         <IntVectorProperty name="SwapRuns" label="Swap Runs" command="SetSwapRuns"
                            number_of_elements="1" default_values="0">
@@ -487,27 +386,16 @@ PANEL = """
           <Property function="Normal" name="Normal"/>
           <Property function="Input" name="Input"/>
         </PropertyGroup>
-        <IntVectorProperty name="Region" command="SetRegion"
-                           number_of_elements="1" default_values="0">
-          <EnumerationDomain name="enum">
-            <Entry value="0" text="Around the Car"/>
-            <Entry value="1" text="Whole Domain"/>
-          </EnumerationDomain>
-        </IntVectorProperty>
         <DoubleVectorProperty name="Margin" label="Margin" command="SetMargin"
                               number_of_elements="1" default_values="0.4">
           <DoubleRangeDomain name="range" min="0" max="3"/>
+          <Documentation>How far past the car the slice reaches, in mesh units.</Documentation>
         </DoubleVectorProperty>
         <IntVectorProperty name="Resolution" label="Resolution" command="SetResolution"
                               number_of_elements="1" default_values="800">
           <IntRangeDomain name="range" min="100" max="3000"/>
+          <Documentation>Sample points along the longer side of the slice.</Documentation>
         </IntVectorProperty>
-        <DoubleVectorProperty name="FreestreamSpeed" label="Freestream Speed" command="SetFreestreamSpeed"
-                              number_of_elements="1" default_values="0">
-        </DoubleVectorProperty>
-        <DoubleVectorProperty name="Density" label="Density" command="SetDensity"
-                              number_of_elements="1" default_values="1.225">
-        </DoubleVectorProperty>
         <IntVectorProperty name="Colormap" command="SetColormap"
                            number_of_elements="1" default_values="0">
           <EnumerationDomain name="enum">
@@ -519,21 +407,16 @@ PANEL = """
                            number_of_elements="1" default_values="0">
           <BooleanDomain name="bool"/>
         </IntVectorProperty>
-        <DoubleVectorProperty name="CustomColorRange" label="Custom Color Range" command="SetCustomColorRange"
+        <DoubleVectorProperty name="CustomColorRange" label="Custom Color Range"
+                              command="SetCustomColorRange"
                               number_of_elements="2" default_values="-1 1">
         </DoubleVectorProperty>
         <IntVectorProperty name="FlowX" label="FlowX" command="SetFlowX"
                               number_of_elements="1" default_values="1" panel_visibility="never">
-        </IntVectorProperty>
-        <StringVectorProperty name="PressureName" label="PressureName" command="SetPressureName"
-                              number_of_elements="1" default_values="pressure" panel_visibility="never">
-        </StringVectorProperty>
-        <StringVectorProperty name="VelocityName" label="VelocityName" command="SetVelocityName"
-                              number_of_elements="1" default_values="velocity" panel_visibility="never">
-        </StringVectorProperty>"""
+        </IntVectorProperty>"""
 
 
-@smproxy.filter(name='SliceDelta', label='Slice Delta')
+@smproxy.filter(name='SliceArrayDelta', label='Slice Array Delta')
 @smproperty.xml(PANEL)
 @smproperty.xml("""
     <OutputPort name="Slice" index="0"/>
@@ -546,15 +429,14 @@ PANEL = """
 @smproperty.input(name='Input', port_index=0)
 @smdomain.datatype(dataTypes=['vtkDataSet', 'vtkCompositeDataSet'],
                    composite_data_supported=True)
-class SliceDelta(VTKPythonAlgorithmBase):
+class SliceArrayDelta(VTKPythonAlgorithmBase):
     def __init__(self):
         super().__init__(nInputPorts=2, nOutputPorts=4, outputType='vtkPolyData')
         self.origin, self.normal = (0.0, 0.0, 0.0), (1.0, 0.0, 0.0)
-        self.quantity, self.other, self.component, self.swap = 0, '', 0, 0
-        self.whole, self.margin, self.resolution = 0, 0.4, 800
-        self.speed, self.density = 0.0, 1.225
+        self.names, self.component, self.swap = ['', ''], 0, 0
+        self.margin, self.resolution = 0.4, 800
         self.colormap, self.custom, self.limits = 0, 0, (-1.0, 1.0)
-        self.flow_x, self.pressure, self.velocity = 1, 'pressure', 'velocity'
+        self.flow_x = 1
         self.runs = [None, None]
 
     def FillInputPortInformation(self, port, info):
@@ -566,11 +448,11 @@ class SliceDelta(VTKPythonAlgorithmBase):
             setattr(self, name, value)
             self.Modified()
 
-    def SetQuantity(self, value):
-        self._set('quantity', value)
+    def SetBaselineArray(self, value):
+        self._set('names', [value or '', self.names[1]])
 
-    def SetOtherArray(self, value):
-        self._set('other', value or '')
+    def SetNewArray(self, value):
+        self._set('names', [self.names[0], value or ''])
 
     def SetComponent(self, value):
         self._set('component', value)
@@ -584,20 +466,11 @@ class SliceDelta(VTKPythonAlgorithmBase):
     def SetNormal(self, x, y, z):
         self._set('normal', (x, y, z))
 
-    def SetRegion(self, value):
-        self._set('whole', value)
-
     def SetMargin(self, value):
         self._set('margin', max(0.0, value))
 
     def SetResolution(self, value):
         self._set('resolution', max(2, value))
-
-    def SetFreestreamSpeed(self, value):
-        self._set('speed', value)
-
-    def SetDensity(self, value):
-        self._set('density', value)
 
     def SetColormap(self, value):
         self._set('colormap', value)
@@ -611,69 +484,36 @@ class SliceDelta(VTKPythonAlgorithmBase):
     def SetFlowX(self, value):
         self._set('flow_x', value)
 
-    def SetPressureName(self, value):
-        self._set('pressure', value)
-
-    def SetVelocityName(self, value):
-        self._set('velocity', value)
-
     def load(self, inputs):
-        """Both runs, rebuilt only when their data has changed."""
+        """Both runs, rebuilt only when their data has changed. Each keeps its own array."""
         for port, label in enumerate(('baseline', 'new')):
             data = vtkDataObject.GetData(inputs[port], 0)
-            stamp = [(b.GetAddressAsString('vtkObject'), b.GetMTime()) for b in leaves(data) if b is not None]
+            stamp = [(b.GetAddressAsString('vtkObject'), b.GetMTime())
+                     for b in leaves(data) if b is not None]
             if self.runs[port] is None or self.runs[port].stamp != stamp:
                 self.runs[port] = None              # frees the old one first
                 run = Run(data, label)
                 run.stamp = stamp
                 self.runs[port] = run
+        for run, name in zip(self.runs, self.names):
+            if not name:
+                raise RuntimeError('Choose an array for each run.')
+            run.array = run.find(name)
         runs = self.runs[::-1] if self.swap else list(self.runs)
         for run, label in zip(runs, ('baseline', 'new')):
             run.label = label
         return runs
 
-    def arrays(self, run):
-        """Names of the arrays that the chosen quantity is made from."""
-        q = self.quantity
-        if q == OTHER:
-            if not self.other:
-                raise RuntimeError('Choose an array under Array.')
-            return [run.find(self.other)]
-        if q == CP:
-            return [run.find(self.pressure)]
-        velocity = run.find(self.velocity)
-        if q == CPT:
-            return [run.find(self.pressure), velocity]
-        if q in (WX, WY, WZ, WMAG):
-            return [VORTICITY + '|' + velocity]
-        return [Q_CRITERION + '|' + velocity] if q == Q else [velocity]
-
-    def evaluate(self, run, data):
-        """The chosen quantity on the grid, from the interpolated arrays."""
-        q, first = self.quantity, data[0]
-        if q in (CPT, CP):
-            speed = self.speed or run.speed_at_inlet(run.find(self.velocity), self.flow_x)
-            head = 0.5 * self.density * speed ** 2
-            if not head > 0:
-                raise RuntimeError('Density must be above zero.')
-            run.used_speed = speed
-            top = first[:, 0]
-            if np.nanmedian(top) > 5e4:
-                print('  WARNING: pressure of the %s run looks absolute, not gauge.' % run.label)
-            if q == CPT:
-                top = top + 0.5 * self.density * (data[1] ** 2).sum(axis=1)
-            return top / head
-        if q in (VX, VY, VZ):
-            return first[:, q - VX]
-        if q in (WX, WY, WZ):
-            return first[:, q - WX]
-        if first.shape[1] == 1:
-            return first[:, 0]
-        if q == OTHER and self.component:
-            if self.component > first.shape[1]:
-                raise RuntimeError('"%s" has no such component.' % self.other)
-            return first[:, self.component - 1]
-        return np.linalg.norm(first, axis=1)
+    def scalar(self, run, data):
+        """One number per point: the array itself, or the chosen part of a vector."""
+        if data.shape[1] == 1:
+            return data[:, 0]
+        if not self.component:
+            return np.linalg.norm(data, axis=1)
+        if self.component > data.shape[1]:
+            raise RuntimeError('"%s" in the %s run has no component %s.'
+                               % (run.array, run.label, ' XYZ'[self.component]))
+        return data[:, self.component - 1]
 
     def RequestData(self, request, inputs, outputs):
         if self.custom and self.limits[1] <= self.limits[0]:
@@ -689,7 +529,7 @@ class SliceDelta(VTKPythonAlgorithmBase):
         if (high <= low).any():
             raise RuntimeError('The two runs do not overlap. Check their origin and units.')
         cars = base.car_blocks + new.car_blocks
-        if not self.whole and cars:
+        if cars:
             a, b = box(cars)
             length = b[0] - a[0]
             a, b = a - self.margin, b + self.margin
@@ -698,7 +538,7 @@ class SliceDelta(VTKPythonAlgorithmBase):
             else:
                 a[0] -= length
             low, high = np.maximum(low, a), np.minimum(high, b)
-        elif not self.whole:
+        else:
             print('  No car surfaces in the data, so the whole domain is shown.')
         across, up = plane_axes(normal)
         corners = np.array([[(low, high)[i][0], (low, high)[j][1], (low, high)[k][2]]
@@ -708,22 +548,23 @@ class SliceDelta(VTKPythonAlgorithmBase):
         spacing = size.max() / (self.resolution - 1)
         nu, nv = np.maximum(np.floor(size / spacing + 1e-6).astype(int) + 1, 2)
 
-        pieces = []
-        result = []
+        pieces, result, vector = [], [], []
         for run in runs:
-            names = self.arrays(run)
-            cut = run.cut(names, origin, normal)
+            cut = run.cut(run.array, origin, normal)
             for nudge in (1e-6, -1e-6):             # exactly on the edge of the domain,
                 if not cut:                         # such as a symmetry plane
                     shift = nudge * np.linalg.norm(run.high - run.low) * normal
-                    cut = run.cut(names, origin + shift, normal)
+                    cut = run.cut(run.array, origin + shift, normal)
             pieces.append(cut)
-            names = [n.split('|')[0] for n in names]
-            data = sample(pieces[-1], names, start, spacing, (nu, nv), origin, across, up)
-            if len(data) < len(names):
+            data = sample(pieces[-1], run.array, start, spacing, (nu, nv), origin, across, up)
+            if data is None:
                 raise RuntimeError('The plane does not cut the %s run. Move it into the '
                                    'domain.' % run.label)
-            result.append(self.evaluate(run, [data[n] for n in names]))
+            vector.append(data.shape[1] > 1)
+            result.append(self.scalar(run, data))
+        if vector[0] != vector[1]:
+            print('  NOTE: one array is a vector and the other is not. Component is only '
+                  'used for the vector.')
         delta = result[1] - result[0]
         good = np.isfinite(delta)
         if not good.any():
@@ -755,6 +596,7 @@ class SliceDelta(VTKPythonAlgorithmBase):
         largest = largest or (np.abs(delta[used]).max() if len(used) else 0) or 1.0
         limits = self.limits if self.custom else (-largest, largest)
         plot.GetFieldData().AddArray(named(limits, 'Color limits'))
+        plot.GetFieldData().AddArray(named([any(vector)], 'Vector'))
 
         def inside(p):
             p = p - origin
@@ -767,12 +609,9 @@ class SliceDelta(VTKPythonAlgorithmBase):
 
         print('Slice delta at (%.4g, %.4g, %.4g), normal (%.3g, %.3g, %.3g), points %.3g apart'
               % (*origin, *normal, spacing))
+        print('  "%s" (new) minus "%s" (baseline)' % (new.array, base.array))
         print('  Delta from %.4g to %.4g, RMS %.4g'
               % (delta[good].min(), delta[good].max(), np.sqrt((delta[good] ** 2).mean())))
-        if self.quantity in (CPT, CP):
-            speeds = base.used_speed, new.used_speed
-            print('  Freestream speed: baseline %.4g, new %.4g%s'
-                  % (*speeds, '' if self.speed else ' (read from the inlet)'))
         return 1
 '''
 
@@ -782,8 +621,8 @@ def menu(names):
 
 
 def load_filter():
-    if not hasattr(paraview.simple, 'SliceDelta'):
-        code = FILTER_PLUGIN.replace('QUANTITY_ENTRIES', menu(q[0] for q in QUANTITIES))
+    if not hasattr(paraview.simple, 'SliceArrayDelta'):
+        code = FILTER_PLUGIN.replace('COMPONENT_ENTRIES', menu(COMPONENTS))
         code = code.replace('COLORMAP_ENTRIES', menu(COLORMAPS))
         path = os.path.join(tempfile.mkdtemp(prefix='paraview_'), 'slice_delta_filter.py')
         with open(path, 'w') as f:
@@ -848,13 +687,14 @@ def check_time(runs):
 
 
 def make_plot(runs):
-    plot = paraview.simple.SliceDelta(registrationName='Slice delta', Input=runs[0],
-                                      NewRun=runs[1])
-    plot.Quantity = QUANTITY
-    plot.FreestreamSpeed, plot.Density = FREESTREAM_SPEED, DENSITY
+    plot = paraview.simple.SliceArrayDelta(registrationName='Slice delta', Input=runs[0],
+                                           NewRun=runs[1])
+    for name, wanted in (('BaselineArray', BASELINE_ARRAY), ('NewArray', NEW_ARRAY)):
+        if wanted in plot.GetProperty(name).GetAvailable():
+            setattr(plot, name, wanted)
+    plot.Component = COMPONENT
     plot.Colormap = COLORMAP
     plot.FlowX = FLOW_X
-    plot.PressureName, plot.VelocityName = PRESSURE, VELOCITY
     b = runs[0].GetDataInformation().GetBounds()
     plot.Origin = [(b[2 * i] + b[2 * i + 1]) / 2 for i in range(3)]
     plot.UpdatePipeline()
@@ -883,7 +723,6 @@ def follow_settings(view, plot, shown, key, labels):
     colors = GetColorTransferFunction('Delta', shown, separate=True)
     colors.AutomaticRescaleRangeMode = 'Never'
     legend = GetScalarBar(colors, view)
-    legend.TitleColor = legend.LabelColor = [0.15, 0.15, 0.15]
     legend.WindowLocation = 'Any Location'
     legend.Orientation = 'Horizontal'
     legend.Position = [0.3, 0.02]
@@ -915,13 +754,18 @@ def follow_settings(view, plot, shown, key, labels):
         if last.get('limits') != limits:
             last['limits'] = limits
             colors.RescaleTransferFunction(*limits)
-        text = QUANTITIES[setting('Quantity')][1]
-        if text is None:
-            text = setting('OtherArray')
+        old, late = setting('BaselineArray'), setting('NewArray')
+        if setting('SwapRuns'):
+            old, late = late, old
+        text = 'Delta %s (new - baseline)' % late
+        if late != old:
+            text = '%s (new) - %s (baseline)' % (late, old)
+        if info.GetArrayInformation('Vector').GetComponentRange(0)[0]:
+            text += ', ' + COMPONENTS[setting('Component')]
         base, new = labels[::-1] if setting('SwapRuns') else labels
-        legend.Title = 'Delta %s (new - baseline)' % text
+        legend.Title = text
         legend.ComponentTitle = ''
-        words = 'New (black outline): %s\nBaseline (green outline): %s' % (new, base)
+        words = 'New (magenta outline): %s\nBaseline (green outline): %s' % (new, base)
         if key.Text != words:
             key.Text = words
 
@@ -950,11 +794,7 @@ def show_plot(plot, labels):
     if GetLayout(view) is not None:
         GetLayout(view).RemoveView(view)
     layout.AssignView(0, view)
-    view.UseColorPaletteForBackground = 0
-    view.BackgroundColorMode = 'Single Color'
-    view.Background = [1.0, 1.0, 1.0]
     view.InteractionMode = '3D'
-    view.OrientationAxesLabelColor = [0.15, 0.15, 0.15]
 
     shown = Show(OutputPort(plot, 0), view)
     shown.Representation = 'Surface'
@@ -980,7 +820,6 @@ def show_plot(plot, labels):
     key = Text(registrationName='Slice delta key')
     words = Show(key, view)
     words.WindowLocation = 'Upper Left Corner'
-    words.Color = [0.15, 0.15, 0.15]
     words.FontSize = 14
     words.Justification = 'Left'
     follow_settings(view, plot, shown, key, labels)

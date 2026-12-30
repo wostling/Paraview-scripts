@@ -15,17 +15,17 @@
 #                      The two names may differ.
 #        Component     for vectors such as velocity: Magnitude, X, Y or Z
 #        Swap Runs     subtract the other way round
-#        Resolution    sample points along the longer side of the slice. Higher is
-#                      sharper and slower.
+#        Resolution    sample points along the longer side of the area around the car.
+#                      Higher is sharper and slower. The rest of the plane uses
+#                      points four times as far apart.
 #        Colormap, Custom Color Range   The range is set from the first slice and
 #                      stays put when the plane moves. It is set again only when you
 #                      pick another array or component. Change it with a custom range
 #                      here, or with ParaView's own rescale buttons.
 #
 #   The plot shows new minus baseline at the same point in space. Points inside
-#   either car are blank. The slice covers the area around the car (MARGIN below),
-#   plus one car length behind it for the wake. Outlines show both cars where the
-#   plane cuts them.
+#   either car are blank. The slice fills the whole domain. Outlines show both
+#   cars where the plane cuts them, if the runs include the car's surfaces.
 #   The arrays "Baseline" and "New" on the slice hold each run's own values.
 #   Messages are printed to View > Output Messages (or the Python Shell).
 #   Before loading a saved state file that uses this plot, run this macro once so
@@ -37,7 +37,7 @@
 #
 # Method
 #   Each run's volume is cut by the plane, and both cuts are interpolated linearly
-#   onto one regular grid, so the meshes do not have to match.
+#   onto one shared grid, so the meshes do not have to match.
 #   Nothing else is calculated: the arrays are used as they are in the files. To
 #   compare something the files lack, add it to both runs first (Calculator or
 #   Gradient filter), then select those two results instead of the files.
@@ -52,7 +52,6 @@ from paraview.simple import *
 BASELINE_ARRAY = 'pressure'        # starting choices. If a run lacks the array, the
 NEW_ARRAY = 'pressure'             # first one in its list is used.
 COMPONENT = 'Magnitude'            # for vectors: 'Magnitude', 'X', 'Y' or 'Z'
-MARGIN = 0.4                       # how far past the car the slice reaches, mesh units
 COLORMAP = 'Cool to Warm'          # one of the names in COLORMAPS below
 
 FLOW_X = 1                         # +1: air flows toward +X (nose points to -X)
@@ -75,7 +74,7 @@ from vtkmodules.vtkCommonCore import vtkPoints
 from vtkmodules.vtkCommonDataModel import (vtkCellArray, vtkCellTypes, vtkDataObject,
                                            vtkGenericCell, vtkPlane, vtkPolyData)
 from vtkmodules.vtkFiltersCore import (vtkAppendPolyData, vtkCellDataToPointData,
-                                       vtkCleanPolyData, vtkFeatureEdges, vtkPlaneCutter)
+                                       vtkCutter, vtkPlaneCutter)
 from vtkmodules.util.numpy_support import vtk_to_numpy, numpy_to_vtk, numpy_to_vtkIdTypeArray
 
 
@@ -198,20 +197,39 @@ def plane_axes(normal):
     return np.cross(up, normal), up
 
 
-def sample(pieces, name, start, spacing, shape, origin, across, up):
+def extent(low, high, origin, direction):
+    """Where a box starts and ends along a direction."""
+    corners = np.array([[x, y, z] for x in (low[0], high[0]) for y in (low[1], high[1])
+                        for z in (low[2], high[2])])
+    along = (corners - origin) @ direction
+    return along.min(), along.max()
+
+
+def graded(start, stop, fine_start, fine_stop, step):
+    """Points from start to stop: step apart in the fine part, four times that outside."""
+    ends = start, max(start, fine_start), min(stop, fine_stop), stop
+    parts = [np.linspace(a, b, max(int(np.ceil((b - a) / size)), 1) + 1)
+             for a, b, size in zip(ends, ends[1:], (4 * step, step, 4 * step))
+             if b - a > 1e-6 * step]
+    return np.unique(np.concatenate(parts))
+
+
+def sample(pieces, name, gu, gv, origin, across, up):
     """Linear interpolation from the cut triangles onto the grid. NaN = no air there."""
-    nu, nv = shape
+    nu, nv = len(gu), len(gv)
+    scale = min(np.diff(gu).min(), np.diff(gv).min())       # work in steps of the finest part
+    gu, gv = gu / scale, gv / scale
     out = None
     for piece in pieces:
         tri = vtk_to_numpy(piece.GetPolys().GetConnectivityArray()).reshape(-1, 3)
         xyz = vtk_to_numpy(piece.GetPoints().GetData()).astype(float) - origin
-        u, v = (xyz @ across - start[0]) / spacing, (xyz @ up - start[1]) / spacing
+        u, v = xyz @ across / scale, xyz @ up / scale
         tu, tv = u[tri], v[tri]
         slack = 1e-6
-        i0 = np.maximum(np.ceil(tu.min(axis=1) - slack), 0).astype(np.int64)
-        i1 = np.minimum(np.floor(tu.max(axis=1) + slack), nu - 1).astype(np.int64)
-        j0 = np.maximum(np.ceil(tv.min(axis=1) - slack), 0).astype(np.int64)
-        j1 = np.minimum(np.floor(tv.max(axis=1) + slack), nv - 1).astype(np.int64)
+        i0 = np.searchsorted(gu, tu.min(axis=1) - slack)
+        i1 = np.searchsorted(gu, tu.max(axis=1) + slack, 'right') - 1
+        j0 = np.searchsorted(gv, tv.min(axis=1) - slack)
+        j1 = np.searchsorted(gv, tv.max(axis=1) + slack, 'right') - 1
         ni, nj = np.maximum(i1 - i0 + 1, 0), np.maximum(j1 - j0 + 1, 0)
         area = ((tu[:, 1] - tu[:, 0]) * (tv[:, 2] - tv[:, 0])
                 - (tu[:, 2] - tu[:, 0]) * (tv[:, 1] - tv[:, 0]))
@@ -230,8 +248,9 @@ def sample(pieces, name, start, spacing, shape, origin, across, up):
             k = np.arange(count.sum()) - np.repeat(np.cumsum(count) - count, count)
             i, j = i0[t] + k // nj[t], j0[t] + k % nj[t]
             a, b, c = tri[t].T
-            wb = ((i - u[a]) * (v[c] - v[a]) - (u[c] - u[a]) * (j - v[a])) / area[t]
-            wc = ((u[b] - u[a]) * (j - v[a]) - (i - u[a]) * (v[b] - v[a])) / area[t]
+            du, dv = gu[i] - u[a], gv[j] - v[a]
+            wb = (du * (v[c] - v[a]) - (u[c] - u[a]) * dv) / area[t]
+            wc = ((u[b] - u[a]) * dv - du * (v[b] - v[a])) / area[t]
             wa = 1 - wb - wc
             # The slack is a distance in grid steps, so slivers do not reach further
             reach = slack * (1 + np.abs(tu[t] - tu[t][:, :1]).max(axis=1)
@@ -244,39 +263,22 @@ def sample(pieces, name, start, spacing, shape, origin, across, up):
     return out
 
 
-def outline(pieces, run, inside):
-    """Edges of the hole that the car leaves in the cut, without the domain walls."""
-    joined = vtkAppendPolyData()
-    for piece in pieces:
-        joined.AddInputData(piece)
-    clean = vtkCleanPolyData()
-    clean.SetInputConnection(joined.GetOutputPort())
-    clean.ToleranceIsAbsoluteOn()
-    clean.SetAbsoluteTolerance(1e-7 * np.linalg.norm(run.high - run.low))
-    edges = vtkFeatureEdges()
-    edges.SetInputConnection(clean.GetOutputPort())
-    edges.FeatureEdgesOff()                 # leaves only the boundary edges
-    edges.NonManifoldEdgesOff()
-    edges.Update()
-    lines = edges.GetOutput()
-    xyz = vtk_to_numpy(lines.GetPoints().GetData()).astype(float)
-    pair = vtk_to_numpy(lines.GetLines().GetConnectivityArray()).reshape(-1, 2)
-    near = 1e-5 * (run.high - run.low).max()
-    on_wall = np.hstack((np.abs(xyz - run.low) < near, np.abs(xyz - run.high) < near))
-    keep = ~(on_wall[pair[:, 0]] & on_wall[pair[:, 1]]).any(axis=1)
-    keep &= inside(xyz)[pair].all(axis=1)
-    used, pair = np.unique(pair[keep], return_inverse=True)
-    return xyz[used], pair.reshape(-1, 2)
-
-
-def write(output, xyz, corners, place):
-    """Points and cells into output. place is its SetPolys or SetLines."""
-    points, cells = vtkPoints(), vtkCellArray()
-    points.SetData(numpy_to_vtk(np.ascontiguousarray(xyz), deep=1))
-    cells.SetData(corners.shape[1],
-                  numpy_to_vtkIdTypeArray(corners.astype(np.int64).ravel(), deep=1))
-    output.SetPoints(points)
-    place(cells)
+def outline(run, origin, normal, output):
+    """Lines where the plane cuts the car's surfaces."""
+    plane, joined = vtkPlane(), vtkAppendPolyData()
+    plane.SetOrigin(origin)
+    plane.SetNormal(normal)
+    for block in run.car_blocks:
+        bare = block.NewInstance()                  # the mesh without its arrays
+        bare.CopyStructure(block)
+        cutter = vtkCutter()
+        cutter.SetInputData(bare)
+        cutter.SetCutFunction(plane)
+        cutter.Update()
+        joined.AddInputData(cutter.GetOutput())
+    if run.car_blocks:
+        joined.Update()
+        output.CopyStructure(joined.GetOutput())
 
 
 def named(data, name):
@@ -285,7 +287,7 @@ def named(data, name):
     return array
 
 
-# The Properties panel, from top to bottom. The last two are set by the macro.
+# The Properties panel, from top to bottom. The last one is set by the macro.
 PANEL = """
         <StringVectorProperty name="BaselineArray" label="Baseline Array"
                               command="SetBaselineArray"
@@ -323,7 +325,8 @@ PANEL = """
         <IntVectorProperty name="Resolution" command="SetResolution"
                               number_of_elements="1" default_values="800">
           <IntRangeDomain name="range" min="100" max="3000"/>
-          <Documentation>Sample points along the longer side of the slice.</Documentation>
+          <Documentation>Sample points along the longer side of the area around the
+            car.</Documentation>
         </IntVectorProperty>
         <IntVectorProperty name="Colormap" command="SetColormap"
                            number_of_elements="1" default_values="0">
@@ -339,8 +342,6 @@ PANEL = """
         <DoubleVectorProperty name="CustomColorRange" label="Custom Color Range"
                               command="SetCustomColorRange"
                               number_of_elements="2" default_values="-1 1"/>
-        <DoubleVectorProperty name="Margin" command="SetMargin" number_of_elements="1"
-                              default_values="0.4" panel_visibility="never"/>
         <IntVectorProperty name="FlowX" command="SetFlowX"
                               number_of_elements="1"
                               default_values="1" panel_visibility="never"/>"""
@@ -356,7 +357,7 @@ def setter(name):
     return change
 
 
-@smproxy.filter(name='SliceDeltaPlot', label='Slice Delta Plot')
+@smproxy.filter(name='FullSliceDelta', label='Full Slice Delta')
 @smproperty.xml(PANEL)
 @smproperty.xml("""
     <OutputPort name="Slice" index="0"/>
@@ -368,14 +369,14 @@ def setter(name):
 @smproperty.input(name='Input', port_index=0)
 @smdomain.datatype(dataTypes=['vtkDataSet', 'vtkCompositeDataSet'],
                    composite_data_supported=True)
-class SliceDeltaPlot(VTKPythonAlgorithmBase):
+class FullSliceDelta(VTKPythonAlgorithmBase):
     def __init__(self):
         super().__init__(nInputPorts=2, nOutputPorts=3, outputType='vtkPolyData')
         # ParaView replaces these with the values in the panel
         self.base_array = self.new_array = None
         self.origin, self.normal = (0.0, 0.0, 0.0), (1.0, 0.0, 0.0)
         self.component = self.swap = self.colormap = self.custom = 0
-        self.resolution, self.margin, self.flow_x = 800, 0.4, 1
+        self.resolution, self.flow_x = 800, 1
         self.limits = (-1.0, 1.0)
         self.runs = [None, None]
 
@@ -387,7 +388,7 @@ class SliceDeltaPlot(VTKPythonAlgorithmBase):
     SetComponent, SetSwapRuns = setter('component'), setter('swap')
     SetOrigin, SetNormal = setter('origin'), setter('normal')
     SetResolution, SetColormap = setter('resolution'), setter('colormap')
-    SetMargin, SetFlowX = setter('margin'), setter('flow_x')
+    SetFlowX = setter('flow_x')
     SetUseCustomColorRange, SetCustomColorRange = setter('custom'), setter('limits')
 
     def load(self, inputs):
@@ -427,39 +428,36 @@ class SliceDeltaPlot(VTKPythonAlgorithmBase):
         normal /= np.linalg.norm(normal)
         base, new = runs = self.load(inputs)
 
-        # The part of the plane to fill: a box seen along the plane's normal
+        # The air that both runs have, and the area around the cars, which gets more detail
         low, high = np.maximum(base.low, new.low), np.minimum(base.high, new.high)
         if (high <= low).any():
             raise RuntimeError('The two runs do not overlap. Check their origin and units.')
+        near_low, near_high = low, high
         cars = base.car_blocks + new.car_blocks
         if cars:
             a, b = box(cars)
             length = b[0] - a[0]
-            a, b = a - self.margin, b + self.margin
+            a, b = a - 0.2 * length, b + 0.2 * length
             if self.flow_x > 0:                     # room for the wake
                 b[0] += length
             else:
                 a[0] -= length
-            low, high = np.maximum(low, a), np.minimum(high, b)
-        else:
-            print('  No car surfaces in the data, so the whole domain is shown.')
+            near_low, near_high = np.maximum(low, a), np.minimum(high, b)
         across, up = plane_axes(normal)
-        corners = np.array([[(low, high)[i][0], (low, high)[j][1], (low, high)[k][2]]
-                            for i in (0, 1) for j in (0, 1) for k in (0, 1)]) - origin
-        start = np.array([(corners @ d).min() for d in (across, up)])
-        size = np.array([(corners @ d).max() for d in (across, up)]) - start
-        spacing = size.max() / (self.resolution - 1)
-        nu, nv = np.maximum(np.floor(size / spacing + 1e-6).astype(int) + 1, 2)
+        near = [extent(near_low, near_high, origin, d) for d in (across, up)]
+        step = max(b - a for a, b in near) / (self.resolution - 1)
+        gu, gv = (graded(*extent(low, high, origin, d), *ends, step)
+                  for d, ends in zip((across, up), near))
+        nu, nv = len(gu), len(gv)
 
-        pieces, result, vector = [], [], False
+        result, vector = [], False
         for run in runs:
             cut = run.cut(run.array, origin, normal)
             for nudge in (1e-6, -1e-6):             # exactly on the edge of the domain,
                 if not cut:                         # such as a symmetry plane
                     shift = nudge * np.linalg.norm(run.high - run.low) * normal
                     cut = run.cut(run.array, origin + shift, normal)
-            pieces.append(cut)
-            data = sample(cut, run.array, start, spacing, (nu, nv), origin, across, up)
+            data = sample(cut, run.array, gu, gv, origin, across, up)
             if data is None:
                 raise RuntimeError('The plane does not cut the %s run. Move it into the '
                                    'domain.' % run.label)
@@ -475,30 +473,32 @@ class SliceDeltaPlot(VTKPythonAlgorithmBase):
         used, quads = np.unique(quads, return_inverse=True)
         if not len(used):
             raise RuntimeError('The two runs share no air on this plane.')
-        u, v = start[0] + (used // nv) * spacing, start[1] + (used % nv) * spacing
+        u, v = gu[used // nv], gv[used % nv]
         xyz = origin + u[:, None] * across + v[:, None] * up
         plot = vtkPolyData.GetData(outputs, 0)
-        write(plot, xyz, quads.reshape(-1, 4), plot.SetPolys)
+        points, cells = vtkPoints(), vtkCellArray()
+        points.SetData(numpy_to_vtk(xyz, deep=1))
+        cells.SetData(4, numpy_to_vtkIdTypeArray(quads.astype(np.int64).ravel(), deep=1))
+        plot.SetPoints(points)
+        plot.SetPolys(cells)
         delta = delta[used]
         plot.GetPointData().SetScalars(named(delta, 'Delta'))
         plot.GetPointData().AddArray(named(result[0][used], 'Baseline'))
         plot.GetPointData().AddArray(named(result[1][used], 'New'))
 
         # Colors are centered on zero. The top 1% is left out of the range, because a
-        # few points next to the walls would otherwise wash out everything else.
-        largest = np.percentile(np.abs(delta), 99) or np.abs(delta).max() or 1.0
+        # few points next to the walls would otherwise wash out everything else. Far from
+        # the car there is little to see, so only the area around it counts.
+        around = ((u >= near[0][0]) & (u <= near[0][1])
+                  & (v >= near[1][0]) & (v <= near[1][1]))
+        around = np.abs(delta[around]) if around.any() else np.abs(delta)
+        largest = np.percentile(around, 99) or np.abs(delta).max() or 1.0
         limits = self.limits if self.custom else (-largest, largest)
         plot.GetFieldData().AddArray(named(limits, 'Color limits'))
         plot.GetFieldData().AddArray(named([vector], 'Vector'))
 
-        def inside(p):
-            p = p - origin
-            return ((p @ across >= start[0]) & (p @ across <= start[0] + size[0])
-                    & (p @ up >= start[1]) & (p @ up <= start[1] + size[1]))
-
-        for port, cut, run in ((1, pieces[1], new), (2, pieces[0], base)):
-            lines = vtkPolyData.GetData(outputs, port)
-            write(lines, *outline(cut, run, inside), lines.SetLines)
+        outline(new, origin, normal, vtkPolyData.GetData(outputs, 1))
+        outline(base, origin, normal, vtkPolyData.GetData(outputs, 2))
         if new.car_blocks:                      # for the macro, to aim the camera
             for axis, ends in zip('XYZ', zip(*box(new.car_blocks))):
                 plot.GetFieldData().AddArray(named(ends, 'Car ' + axis))
@@ -511,7 +511,7 @@ def menu(names):
 
 
 def load_filter():
-    if not hasattr(paraview.simple, 'SliceDeltaPlot'):
+    if not hasattr(paraview.simple, 'FullSliceDelta'):
         code = FILTER_PLUGIN.replace('COMPONENT_ENTRIES', menu(COMPONENTS))
         code = code.replace('COLORMAP_ENTRIES', menu(COLORMAPS))
         path = os.path.join(tempfile.mkdtemp(prefix='paraview_'), 'slice_delta_filter.py')
@@ -586,13 +586,13 @@ def center(b):
 
 
 def make_plot(runs):
-    plot = paraview.simple.SliceDeltaPlot(registrationName='Slice delta', Input=runs[0],
+    plot = paraview.simple.FullSliceDelta(registrationName='Slice delta', Input=runs[0],
                                           NewRun=runs[1])
     for name, wanted in (('BaselineArray', BASELINE_ARRAY), ('NewArray', NEW_ARRAY)):
         if wanted in plot.GetProperty(name).GetAvailable():
             setattr(plot, name, wanted)
     plot.Component, plot.Colormap = COMPONENT, COLORMAP
-    plot.Margin, plot.FlowX = MARGIN, FLOW_X
+    plot.FlowX = FLOW_X
     plot.Origin = center(runs[0].GetDataInformation().GetBounds())
     plot.UpdatePipeline()
     if plot.GetDataInformation().GetNumberOfPoints() == 0:

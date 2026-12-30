@@ -17,8 +17,10 @@
 #        Swap Runs     subtract the other way round
 #        Resolution    sample points along the longer side of the slice. Higher is
 #                      sharper and slower.
-#        Colormap, Custom Color Range   set a range to compare several slices.
-#                      Otherwise the colors rescale for each slice.
+#        Colormap, Custom Color Range   The range is set from the first slice and
+#                      stays put when the plane moves. It is set again only when you
+#                      pick another array or component. Change it with a custom range
+#                      here, or with ParaView's own rescale buttons.
 #
 #   The plot shows new minus baseline at the same point in space. Points inside
 #   either car are blank. The slice covers the area around the car (MARGIN below),
@@ -71,12 +73,9 @@ from paraview.util.vtkAlgorithm import (VTKPythonAlgorithmBase, smdomain,
                                         smproperty, smproxy)
 from vtkmodules.vtkCommonCore import vtkPoints
 from vtkmodules.vtkCommonDataModel import (vtkCellArray, vtkCellTypes, vtkDataObject,
-                                           vtkGenericCell, vtkPlane, vtkPolyData,
-                                           vtkUnstructuredGrid)
-from vtkmodules.vtkFiltersCore import (vtkAppendFilter, vtkAppendPolyData,
-                                       vtkCellDataToPointData, vtkCleanPolyData,
-                                       vtkFeatureEdges, vtkPlaneCutter, vtkTriangleFilter)
-from vtkmodules.vtkFiltersGeometry import vtkDataSetSurfaceFilter
+                                           vtkGenericCell, vtkPlane, vtkPolyData)
+from vtkmodules.vtkFiltersCore import (vtkAppendPolyData, vtkCellDataToPointData,
+                                       vtkCleanPolyData, vtkFeatureEdges, vtkPlaneCutter)
 from vtkmodules.util.numpy_support import vtk_to_numpy, numpy_to_vtk, numpy_to_vtkIdTypeArray
 
 
@@ -107,28 +106,6 @@ def box(blocks):
     return b[:, :, 0].min(axis=0), b[:, :, 1].max(axis=0)
 
 
-def values(point_data, name):
-    return vtk_to_numpy(point_data.GetArray(name)).astype(float)
-
-
-def new_cutter(grid):
-    cutter = vtkPlaneCutter()
-    cutter.SetInputData(grid)
-    cutter.SetPlane(vtkPlane())
-    cutter.ComputeNormalsOff()
-    cutter.GeneratePolygonsOff()
-    return cutter
-
-
-def triangles_only(poly):
-    if poly.GetPolys().GetMaxCellSize() <= 3:
-        return poly
-    convert = vtkTriangleFilter()
-    convert.SetInputData(poly)
-    convert.Update()
-    return convert.GetOutput()
-
-
 class Run:
     """One simulation. Keeps what is slow to compute, so moving the plane is quick."""
 
@@ -150,8 +127,7 @@ class Run:
                 'in your Extract Block.' % label)
         self.low, self.high = box(self.volumes)
         self.car_blocks = [s for s in surfaces if self.on_car(s)]
-        self.car = None
-        self.grids, self.cutters = {}, {}
+        self.cutters = {}
 
     def on_car(self, block):
         """Leaves out the tunnel walls, inlet, outlet, symmetry plane and ground."""
@@ -162,100 +138,64 @@ class Run:
                     or low[0] < self.low[0] + near[0] or high[0] > self.high[0] - near[0]
                     or high[2] > self.high[2] - near[2])
 
-    def find(self, name):
-        """The array called name, whatever its capitals, in every volume block."""
-        available = set()
-        for i, block in enumerate(self.volumes):
-            for data in (block.GetPointData(), block.GetCellData()):
-                for k in range(data.GetNumberOfArrays()):
-                    if data.GetArrayName(k):
-                        available.add(data.GetArrayName(k))
-        for candidate in sorted(available, key=lambda a: a != name):
-            if candidate.lower() == name.lower():
-                return candidate
-        raise RuntimeError('The %s run has no array "%s" in its volume. It has: %s.'
-                           % (self.label, name, ', '.join(sorted(available)) or 'none'))
-
-    def grid(self, i, name):
-        """Volume block i as an unstructured grid with one point array from the file."""
-        if (i, name) in self.grids:
-            return self.grids[i, name]
-        block = self.volumes[i]
-        if not block.IsA('vtkUnstructuredGrid'):
-            convert = vtkAppendFilter()
-            convert.AddInputData(block)
-            convert.Update()
-            block = convert.GetOutput()
-        bare = vtkUnstructuredGrid()
-        bare.CopyStructure(block)
-        array = block.GetPointData().GetArray(name)
-        if array is None:
-            array = block.GetCellData().GetArray(name)
-            if array is None:
-                return None
-            bare.GetCellData().AddArray(array)
-            convert = vtkCellDataToPointData()
-            convert.SetInputData(bare)
-            convert.Update()
-            array = convert.GetOutput().GetPointData().GetArray(name)
-            bare.GetCellData().Initialize()
-        bare.GetPointData().AddArray(array)
-        self.grids[i, name] = bare
-        return bare
+    def check(self, name):
+        """Stops with a list of the arrays there are, if the volume lacks this one."""
+        found = {data.GetArrayName(k) for block in self.volumes
+                 for data in (block.GetPointData(), block.GetCellData())
+                 for k in range(data.GetNumberOfArrays())}
+        if name not in found:
+            raise RuntimeError('The %s run has no array "%s" in its volume. It has: %s.'
+                               % (self.label, name, ', '.join(sorted(filter(None, found)))))
 
     def cutter(self, i, name):
         """Cuts volume block i. Kept, so its search tree is built only once."""
         if (i, name) not in self.cutters:
-            grid = self.grid(i, name)
-            self.cutters[i, name] = None if grid is None else new_cutter(grid)
+            block = self.volumes[i]
+            bare = block.NewInstance()              # the mesh with only this array
+            bare.CopyStructure(block)
+            array = block.GetPointData().GetArray(name)
+            if array is None:
+                bare.GetCellData().AddArray(block.GetCellData().GetArray(name))
+                convert = vtkCellDataToPointData()
+                convert.SetInputData(bare)
+                convert.Update()
+                array = convert.GetOutput().GetPointData().GetArray(name)
+                bare.GetCellData().Initialize()
+            if array is None:
+                print('  WARNING: skipped a volume block of the %s run without "%s".'
+                      % (self.label, name))
+                self.cutters[i, name] = None
+                return None
+            bare.GetPointData().AddArray(array)
+            cutter = vtkPlaneCutter()
+            cutter.SetInputData(bare)
+            cutter.SetPlane(vtkPlane())
+            cutter.ComputeNormalsOff()
+            cutter.GeneratePolygonsOff()
+            self.cutters[i, name] = cutter
         return self.cutters[i, name]
 
     def cut(self, name, origin, normal):
         """Triangles where the plane meets the volume, with one array on their points."""
-        found, missing = [], 0
+        found = []
         for i in range(len(self.volumes)):
             cutter = self.cutter(i, name)
             if cutter is None:
-                missing += 1
                 continue
             cutter.GetPlane().SetOrigin(origin)
             cutter.GetPlane().SetNormal(normal)
             cutter.Update()
-            for piece in leaves(cutter.GetOutputDataObject(0)):
-                if piece is not None and piece.GetNumberOfPolys():
-                    found.append(triangles_only(piece))
-        if missing:
-            print('  WARNING: %d volume block(s) of the %s run lack %s and were skipped.'
-                  % (missing, self.label, name))
+            found += [piece for piece in leaves(cutter.GetOutputDataObject(0))
+                      if piece is not None and piece.GetNumberOfPolys()]
         return found
-
-    def surface(self):
-        if self.car is None:
-            joined = vtkAppendPolyData()
-            for block in self.car_blocks:
-                skin = vtkDataSetSurfaceFilter()
-                skin.SetInputData(block)
-                skin.Update()
-                bare = vtkPolyData()
-                bare.CopyStructure(skin.GetOutput())
-                joined.AddInputData(bare)
-            if self.car_blocks:
-                joined.Update()
-            self.car = joined.GetOutput() if self.car_blocks else vtkPolyData()
-        return self.car
 
 
 def plane_axes(normal):
     """Directions across and up the slice. Up is as close to +Z as it can be."""
-    up = np.array([0.0, 0.0, 1.0])
-    if abs(normal[2]) > 0.999:
-        up = np.array([0.0, 1.0, 0.0])
+    up = np.array([0.0, 1.0, 0.0] if abs(normal[2]) > 0.999 else [0.0, 0.0, 1.0])
     up = up - normal * (up @ normal)
     up /= np.linalg.norm(up)
-    across = np.cross(up, normal)
-    if across[np.argmax(np.abs(across))] < 0:
-        across = -across
-    return across, up
+    return np.cross(up, normal), up
 
 
 def sample(pieces, name, start, spacing, shape, origin, across, up):
@@ -278,7 +218,7 @@ def sample(pieces, name, start, spacing, shape, origin, across, up):
         use = np.flatnonzero((ni * nj > 0) & (area != 0))
         if not len(use):
             continue
-        d = values(piece.GetPointData(), name)
+        d = vtk_to_numpy(piece.GetPointData().GetArray(name)).astype(float)
         d = d.reshape(len(d), -1)
         if out is None:
             out = np.full((nu * nv, d.shape[1]), np.nan)
@@ -308,24 +248,17 @@ def outline(pieces, run, inside):
     """Edges of the hole that the car leaves in the cut, without the domain walls."""
     joined = vtkAppendPolyData()
     for piece in pieces:
-        bare = vtkPolyData()
-        bare.CopyStructure(piece)
-        joined.AddInputData(bare)
+        joined.AddInputData(piece)
     clean = vtkCleanPolyData()
     clean.SetInputConnection(joined.GetOutputPort())
     clean.ToleranceIsAbsoluteOn()
     clean.SetAbsoluteTolerance(1e-7 * np.linalg.norm(run.high - run.low))
     edges = vtkFeatureEdges()
     edges.SetInputConnection(clean.GetOutputPort())
-    edges.BoundaryEdgesOn()
-    edges.FeatureEdgesOff()
+    edges.FeatureEdgesOff()                 # leaves only the boundary edges
     edges.NonManifoldEdgesOff()
-    edges.ManifoldEdgesOff()
-    edges.ColoringOff()
     edges.Update()
     lines = edges.GetOutput()
-    if not lines.GetNumberOfLines():
-        return np.zeros((0, 3)), np.zeros((0, 2), np.int64)
     xyz = vtk_to_numpy(lines.GetPoints().GetData()).astype(float)
     pair = vtk_to_numpy(lines.GetLines().GetConnectivityArray()).reshape(-1, 2)
     near = 1e-5 * (run.high - run.low).max()
@@ -333,15 +266,17 @@ def outline(pieces, run, inside):
     keep = ~(on_wall[pair[:, 0]] & on_wall[pair[:, 1]]).any(axis=1)
     keep &= inside(xyz)[pair].all(axis=1)
     used, pair = np.unique(pair[keep], return_inverse=True)
-    return xyz[used], pair.reshape(-1, 2).astype(np.int64)
+    return xyz[used], pair.reshape(-1, 2)
 
 
-def write_lines(output, xyz, pair):
+def write(output, xyz, corners, place):
+    """Points and cells into output. place is its SetPolys or SetLines."""
     points, cells = vtkPoints(), vtkCellArray()
     points.SetData(numpy_to_vtk(np.ascontiguousarray(xyz), deep=1))
-    cells.SetData(2, numpy_to_vtkIdTypeArray(np.ascontiguousarray(pair).ravel(), deep=1))
+    cells.SetData(corners.shape[1],
+                  numpy_to_vtkIdTypeArray(corners.astype(np.int64).ravel(), deep=1))
     output.SetPoints(points)
-    output.SetLines(cells)
+    place(cells)
 
 
 def named(data, name):
@@ -376,18 +311,16 @@ PANEL = """
                            number_of_elements="1" default_values="0">
           <BooleanDomain name="bool"/>
         </IntVectorProperty>
-        <DoubleVectorProperty name="Origin" label="Origin" command="SetOrigin"
-                              number_of_elements="3" default_values="0 0 0">
-        </DoubleVectorProperty>
-        <DoubleVectorProperty name="Normal" label="Normal" command="SetNormal"
-                              number_of_elements="3" default_values="1 0 0">
-        </DoubleVectorProperty>
+        <DoubleVectorProperty name="Origin" command="SetOrigin"
+                              number_of_elements="3" default_values="0 0 0"/>
+        <DoubleVectorProperty name="Normal" command="SetNormal"
+                              number_of_elements="3" default_values="1 0 0"/>
         <PropertyGroup label="Plane" panel_widget="InteractivePlane">
           <Property function="Origin" name="Origin"/>
           <Property function="Normal" name="Normal"/>
           <Property function="Input" name="Input"/>
         </PropertyGroup>
-        <IntVectorProperty name="Resolution" label="Resolution" command="SetResolution"
+        <IntVectorProperty name="Resolution" command="SetResolution"
                               number_of_elements="1" default_values="800">
           <IntRangeDomain name="range" min="100" max="3000"/>
           <Documentation>Sample points along the longer side of the slice.</Documentation>
@@ -405,83 +338,57 @@ PANEL = """
         </IntVectorProperty>
         <DoubleVectorProperty name="CustomColorRange" label="Custom Color Range"
                               command="SetCustomColorRange"
-                              number_of_elements="2" default_values="-1 1">
-        </DoubleVectorProperty>
+                              number_of_elements="2" default_values="-1 1"/>
         <DoubleVectorProperty name="Margin" command="SetMargin" number_of_elements="1"
-                              default_values="0.4" panel_visibility="never">
-        </DoubleVectorProperty>
-        <IntVectorProperty name="FlowX" label="FlowX" command="SetFlowX"
-                              number_of_elements="1" default_values="1" panel_visibility="never">
-        </IntVectorProperty>"""
+                              default_values="0.4" panel_visibility="never"/>
+        <IntVectorProperty name="FlowX" command="SetFlowX"
+                              number_of_elements="1"
+                              default_values="1" panel_visibility="never"/>"""
 
 
-@smproxy.filter(name='SliceRunDelta', label='Slice Run Delta')
+def setter(name):
+    """A method that ParaView calls when a setting changes."""
+    def change(self, *value):
+        value = value if len(value) > 1 else value[0]
+        if getattr(self, name) != value:
+            setattr(self, name, value)
+            self.Modified()
+    return change
+
+
+@smproxy.filter(name='SliceDeltaPlot', label='Slice Delta Plot')
 @smproperty.xml(PANEL)
 @smproperty.xml("""
     <OutputPort name="Slice" index="0"/>
     <OutputPort name="New outline" index="1"/>
-    <OutputPort name="Baseline outline" index="2"/>
-    <OutputPort name="New car" index="3"/>""")
+    <OutputPort name="Baseline outline" index="2"/>""")
 @smproperty.input(name='NewRun', port_index=1)
 @smdomain.datatype(dataTypes=['vtkDataSet', 'vtkCompositeDataSet'],
                    composite_data_supported=True)
 @smproperty.input(name='Input', port_index=0)
 @smdomain.datatype(dataTypes=['vtkDataSet', 'vtkCompositeDataSet'],
                    composite_data_supported=True)
-class SliceRunDelta(VTKPythonAlgorithmBase):
+class SliceDeltaPlot(VTKPythonAlgorithmBase):
     def __init__(self):
-        super().__init__(nInputPorts=2, nOutputPorts=4, outputType='vtkPolyData')
+        super().__init__(nInputPorts=2, nOutputPorts=3, outputType='vtkPolyData')
+        # ParaView replaces these with the values in the panel
+        self.base_array = self.new_array = None
         self.origin, self.normal = (0.0, 0.0, 0.0), (1.0, 0.0, 0.0)
-        self.names, self.component, self.swap = ['', ''], 0, 0
-        self.margin, self.resolution = 0.4, 800
-        self.colormap, self.custom, self.limits = 0, 0, (-1.0, 1.0)
-        self.flow_x = 1
+        self.component = self.swap = self.colormap = self.custom = 0
+        self.resolution, self.margin, self.flow_x = 800, 0.4, 1
+        self.limits = (-1.0, 1.0)
         self.runs = [None, None]
 
     def FillInputPortInformation(self, port, info):
         info.Set(self.INPUT_REQUIRED_DATA_TYPE(), 'vtkDataObject')
         return 1
 
-    def _set(self, name, value):
-        if getattr(self, name) != value:
-            setattr(self, name, value)
-            self.Modified()
-
-    def SetBaselineArray(self, value):
-        self._set('names', [value or '', self.names[1]])
-
-    def SetNewArray(self, value):
-        self._set('names', [self.names[0], value or ''])
-
-    def SetComponent(self, value):
-        self._set('component', value)
-
-    def SetSwapRuns(self, value):
-        self._set('swap', value)
-
-    def SetOrigin(self, x, y, z):
-        self._set('origin', (x, y, z))
-
-    def SetNormal(self, x, y, z):
-        self._set('normal', (x, y, z))
-
-    def SetMargin(self, value):
-        self._set('margin', max(0.0, value))
-
-    def SetResolution(self, value):
-        self._set('resolution', max(2, value))
-
-    def SetColormap(self, value):
-        self._set('colormap', value)
-
-    def SetUseCustomColorRange(self, value):
-        self._set('custom', value)
-
-    def SetCustomColorRange(self, low, high):
-        self._set('limits', (low, high))
-
-    def SetFlowX(self, value):
-        self._set('flow_x', value)
+    SetBaselineArray, SetNewArray = setter('base_array'), setter('new_array')
+    SetComponent, SetSwapRuns = setter('component'), setter('swap')
+    SetOrigin, SetNormal = setter('origin'), setter('normal')
+    SetResolution, SetColormap = setter('resolution'), setter('colormap')
+    SetMargin, SetFlowX = setter('margin'), setter('flow_x')
+    SetUseCustomColorRange, SetCustomColorRange = setter('custom'), setter('limits')
 
     def load(self, inputs):
         """Both runs, rebuilt only when their data has changed. Each keeps its own array."""
@@ -491,28 +398,25 @@ class SliceRunDelta(VTKPythonAlgorithmBase):
                      for b in leaves(data) if b is not None]
             if self.runs[port] is None or self.runs[port].stamp != stamp:
                 self.runs[port] = None              # frees the old one first
-                run = Run(data, label)
-                run.stamp = stamp
-                self.runs[port] = run
-        for run, name in zip(self.runs, self.names):
+                self.runs[port] = Run(data, label)
+                self.runs[port].stamp = stamp
+        for run, name in zip(self.runs, (self.base_array, self.new_array)):
             if not name:
                 raise RuntimeError('Choose an array for each run.')
-            run.array = run.find(name)
-        runs = self.runs[::-1] if self.swap else list(self.runs)
+            run.check(name)
+            run.array = name
+        runs = self.runs[::-1] if self.swap else self.runs
         for run, label in zip(runs, ('baseline', 'new')):
             run.label = label
         return runs
 
-    def scalar(self, run, data):
+    def scalar(self, data):
         """One number per point: the array itself, or the chosen part of a vector."""
         if data.shape[1] == 1:
             return data[:, 0]
-        if not self.component:
-            return np.linalg.norm(data, axis=1)
-        if self.component > data.shape[1]:
-            raise RuntimeError('"%s" in the %s run has no component %s.'
-                               % (run.array, run.label, ' XYZ'[self.component]))
-        return data[:, self.component - 1]
+        if self.component:
+            return data[:, self.component - 1]
+        return np.linalg.norm(data, axis=1)
 
     def RequestData(self, request, inputs, outputs):
         if self.custom and self.limits[1] <= self.limits[0]:
@@ -547,7 +451,7 @@ class SliceRunDelta(VTKPythonAlgorithmBase):
         spacing = size.max() / (self.resolution - 1)
         nu, nv = np.maximum(np.floor(size / spacing + 1e-6).astype(int) + 1, 2)
 
-        pieces, result, vector = [], [], []
+        pieces, result, vector = [], [], False
         for run in runs:
             cut = run.cut(run.array, origin, normal)
             for nudge in (1e-6, -1e-6):             # exactly on the edge of the domain,
@@ -555,62 +459,49 @@ class SliceRunDelta(VTKPythonAlgorithmBase):
                     shift = nudge * np.linalg.norm(run.high - run.low) * normal
                     cut = run.cut(run.array, origin + shift, normal)
             pieces.append(cut)
-            data = sample(pieces[-1], run.array, start, spacing, (nu, nv), origin, across, up)
+            data = sample(cut, run.array, start, spacing, (nu, nv), origin, across, up)
             if data is None:
                 raise RuntimeError('The plane does not cut the %s run. Move it into the '
                                    'domain.' % run.label)
-            vector.append(data.shape[1] > 1)
-            result.append(self.scalar(run, data))
-        if vector[0] != vector[1]:
-            print('  NOTE: one array is a vector and the other is not. Component is only '
-                  'used for the vector.')
+            vector = vector or data.shape[1] > 1
+            result.append(self.scalar(data))
         delta = result[1] - result[0]
-        good = np.isfinite(delta)
-        if not good.any():
-            raise RuntimeError('The two runs share no air on this plane.')
 
         # Keep the grid squares whose four corners are in the air of both runs
-        mask = good.reshape(nu, nv)
+        mask = np.isfinite(delta).reshape(nu, nv)
         full = mask[:-1, :-1] & mask[1:, :-1] & mask[1:, 1:] & mask[:-1, 1:]
         corner = (np.arange(nu - 1)[:, None] * nv + np.arange(nv - 1))[full]
         quads = np.column_stack((corner, corner + nv, corner + nv + 1, corner + 1))
-        used = np.unique(quads)
-        renumber = np.zeros(nu * nv, np.int64)
-        renumber[used] = np.arange(len(used))
+        used, quads = np.unique(quads, return_inverse=True)
+        if not len(used):
+            raise RuntimeError('The two runs share no air on this plane.')
         u, v = start[0] + (used // nv) * spacing, start[1] + (used % nv) * spacing
         xyz = origin + u[:, None] * across + v[:, None] * up
         plot = vtkPolyData.GetData(outputs, 0)
-        points, cells = vtkPoints(), vtkCellArray()
-        points.SetData(numpy_to_vtk(xyz, deep=1))
-        cells.SetData(4, numpy_to_vtkIdTypeArray(renumber[quads].ravel(), deep=1))
-        plot.SetPoints(points)
-        plot.SetPolys(cells)
-        plot.GetPointData().SetScalars(named(delta[used], 'Delta'))
+        write(plot, xyz, quads.reshape(-1, 4), plot.SetPolys)
+        delta = delta[used]
+        plot.GetPointData().SetScalars(named(delta, 'Delta'))
         plot.GetPointData().AddArray(named(result[0][used], 'Baseline'))
         plot.GetPointData().AddArray(named(result[1][used], 'New'))
 
         # Colors are centered on zero. The top 1% is left out of the range, because a
         # few points next to the walls would otherwise wash out everything else.
-        largest = np.percentile(np.abs(delta[used]), 99) if len(used) else 0
-        largest = largest or (np.abs(delta[used]).max() if len(used) else 0) or 1.0
+        largest = np.percentile(np.abs(delta), 99) or np.abs(delta).max() or 1.0
         limits = self.limits if self.custom else (-largest, largest)
         plot.GetFieldData().AddArray(named(limits, 'Color limits'))
-        plot.GetFieldData().AddArray(named([any(vector)], 'Vector'))
+        plot.GetFieldData().AddArray(named([vector], 'Vector'))
 
         def inside(p):
             p = p - origin
             return ((p @ across >= start[0]) & (p @ across <= start[0] + size[0])
                     & (p @ up >= start[1]) & (p @ up <= start[1] + size[1]))
 
-        write_lines(vtkPolyData.GetData(outputs, 1), *outline(pieces[1], new, inside))
-        write_lines(vtkPolyData.GetData(outputs, 2), *outline(pieces[0], base, inside))
-        vtkPolyData.GetData(outputs, 3).ShallowCopy(new.surface())
-
-        print('Slice delta at (%.4g, %.4g, %.4g), normal (%.3g, %.3g, %.3g), points %.3g apart'
-              % (*origin, *normal, spacing))
-        print('  "%s" (new) minus "%s" (baseline)' % (new.array, base.array))
-        print('  Delta from %.4g to %.4g, RMS %.4g'
-              % (delta[good].min(), delta[good].max(), np.sqrt((delta[good] ** 2).mean())))
+        for port, cut, run in ((1, pieces[1], new), (2, pieces[0], base)):
+            lines = vtkPolyData.GetData(outputs, port)
+            write(lines, *outline(cut, run, inside), lines.SetLines)
+        if new.car_blocks:                      # for the macro, to aim the camera
+            for axis, ends in zip('XYZ', zip(*box(new.car_blocks))):
+                plot.GetFieldData().AddArray(named(ends, 'Car ' + axis))
         return 1
 '''
 
@@ -620,7 +511,7 @@ def menu(names):
 
 
 def load_filter():
-    if not hasattr(paraview.simple, 'SliceRunDelta'):
+    if not hasattr(paraview.simple, 'SliceDeltaPlot'):
         code = FILTER_PLUGIN.replace('COMPONENT_ENTRIES', menu(COMPONENTS))
         code = code.replace('COLORMAP_ENTRIES', menu(COLORMAPS))
         path = os.path.join(tempfile.mkdtemp(prefix='paraview_'), 'slice_delta_filter.py')
@@ -631,23 +522,20 @@ def load_filter():
 
 def pick_runs():
     """The two selected runs, or the only two files open. The first opened comes first."""
-    sources = sorted(GetSources().items(), key=lambda item: int(item[0][1]))
-    chosen = []
+    sources = sorted(GetSources().items(), key=lambda item: file_id(item[1]))
     model = servermanager.ProxyManager().GetSelectionModel('ActiveSources')
-    if model is not None:
-        ids = set()
-        for i in range(model.GetNumberOfSelectedProxies()):
-            proxy = model.GetSelectedProxy(i)
-            if proxy.IsA('vtkSMOutputPort'):
-                proxy = proxy.GetSourceProxy()
-            ids.add(proxy.GetGlobalID())
-        chosen = [s for s in sources if s[1].SMProxy.GetGlobalID() in ids]
+    ids = set()
+    for i in range(model.GetNumberOfSelectedProxies()):
+        proxy = model.GetSelectedProxy(i)
+        if proxy.IsA('vtkSMOutputPort'):
+            proxy = proxy.GetSourceProxy()
+        ids.add(proxy.GetGlobalID())
+    chosen = [s for s in sources if s[1].SMProxy.GetGlobalID() in ids]
     if len(chosen) != 2:
         chosen = [s for s in sources if file_name(s[1])]
     if len(chosen) != 2:
         raise RuntimeError('Select the two runs to compare in the Pipeline Browser '
                            '(Ctrl+click), then run this macro again.')
-    chosen.sort(key=lambda item: file_id(item[1]))
     runs = [source for _, source in chosen]
     labels = [key[0] for key, _ in chosen]
     if labels[0] == labels[1]:             # same file name: tell them apart by folder
@@ -666,45 +554,52 @@ def file_id(source):
 
 
 def file_name(source):
-    for name in ('CaseFileName', 'FileName', 'FileNames'):
+    for name in ('CaseFileName', 'FileName'):
         if source.SMProxy.GetProperty(name):
             value = source.GetPropertyValue(name)
-            return str(value if isinstance(value, str) else (list(value) or [''])[0])
+            return value if isinstance(value, str) else value[0]
     return ''
 
 
-def check_time(runs):
+def check_time():
     """Runs saved with several steps open on the first one, which is rarely wanted."""
-    now = GetAnimationScene().AnimationTime
-    for run in runs:
-        steps = getattr(run, 'TimestepValues', None)
-        steps = [steps] if isinstance(steps, (int, float)) else list(steps or [])
-        if len(steps) > 1 and now < steps[-1]:
-            print('  NOTE: the files hold several time steps and ParaView is not on the '
-                  'last one. Use the Last Frame button to see the final result.')
-            return
+    steps = GetTimeKeeper().TimestepValues
+    if hasattr(steps, '__len__') and len(steps) > 1 and GetTimeKeeper().Time < steps[-1]:
+        print('  NOTE: the files hold several time steps and ParaView is not on the last '
+              'one. Use the Last Frame button to see the final result.')
+
+
+def field_range(plot, name):
+    """Lowest and highest value of an array in the slice's field data, if it is there."""
+    info = plot.GetDataInformation().DataInformation.GetFieldDataInformation()
+    array = info.GetArrayInformation(name)
+    return None if array is None else array.GetComponentRange(0)
+
+
+def car_bounds(plot):
+    ends = [field_range(plot, 'Car ' + axis) for axis in 'XYZ']
+    return None if None in ends else [end for pair in ends for end in pair]
+
+
+def center(b):
+    return [(b[0] + b[1]) / 2, (b[2] + b[3]) / 2, (b[4] + b[5]) / 2]
 
 
 def make_plot(runs):
-    plot = paraview.simple.SliceRunDelta(registrationName='Slice delta', Input=runs[0],
-                                         NewRun=runs[1])
+    plot = paraview.simple.SliceDeltaPlot(registrationName='Slice delta', Input=runs[0],
+                                          NewRun=runs[1])
     for name, wanted in (('BaselineArray', BASELINE_ARRAY), ('NewArray', NEW_ARRAY)):
         if wanted in plot.GetProperty(name).GetAvailable():
             setattr(plot, name, wanted)
-    plot.Component = COMPONENT
-    plot.Colormap = COLORMAP
+    plot.Component, plot.Colormap = COMPONENT, COLORMAP
     plot.Margin, plot.FlowX = MARGIN, FLOW_X
-    b = runs[0].GetDataInformation().GetBounds()
-    plot.Origin = [(b[2 * i] + b[2 * i + 1]) / 2 for i in range(3)]
+    plot.Origin = center(runs[0].GetDataInformation().GetBounds())
     plot.UpdatePipeline()
-    car = OutputPort(plot, 3).GetDataInformation()
-    if car.GetNumberOfPoints():            # start in the middle of the car instead
-        b = car.GetBounds()
-        plot.Origin = [(b[2 * i] + b[2 * i + 1]) / 2 for i in range(3)]
-        plot.UpdatePipeline()
     if plot.GetDataInformation().GetNumberOfPoints() == 0:
         Delete(plot)
         raise RuntimeError('No delta was computed. See the message above.')
+    if car_bounds(plot):                   # start in the middle of the car instead
+        plot.Origin = center(car_bounds(plot))
     return plot
 
 
@@ -729,44 +624,41 @@ def follow_settings(view, plot, shown, key, labels):
     legend.HorizontalTitle = 1
     # Newer versions write number formats as {:.3g} instead of %.3g
     legend.RangeLabelFormat = '{:.3g}' if '{' in legend.RangeLabelFormat else '%.3g'
-    last = {'busy': False}
+    last = {}
 
     def setting(name):
         return plot.SMProxy.GetProperty(name).GetElement(0)
 
     def refresh(*_):
-        if last['busy']:                   # the update below calls this again
+        if last.get('busy'):               # the update below calls this again
             return
         last['busy'] = True
-        try:
-            plot.UpdatePipeline()          # the event can come before the new numbers
-        finally:
-            last['busy'] = False
+        plot.UpdatePipeline()              # the event can come before the new numbers
+        last['busy'] = False
         # Only touch what changed, so edits made in the Color Map Editor survive
-        info = plot.GetDataInformation().DataInformation.GetFieldDataInformation()
-        if info.GetArrayInformation('Color limits') is None:
+        limits = field_range(plot, 'Color limits')
+        if limits is None:
             return
-        limits = info.GetArrayInformation('Color limits').GetComponentRange(0)
         if last.get('colormap') != setting('Colormap'):
             last['colormap'] = setting('Colormap')
             apply_colormap(colors, COLORMAPS[last['colormap']])
-        if last.get('limits') != limits:
-            last['limits'] = limits
+        # Moving the plane must not change the range, only a new quantity or custom range
+        custom = setting('UseCustomColorRange')
+        reason = [setting(name) for name in ('BaselineArray', 'NewArray', 'Component')]
+        reason.append(limits if custom else None)
+        if last.get('reason') != reason:
+            last['reason'] = reason
             colors.RescaleTransferFunction(*limits)
-        old, late = setting('BaselineArray'), setting('NewArray')
+        names = [setting('BaselineArray'), setting('NewArray')]
+        base, new = labels
         if setting('SwapRuns'):
-            old, late = late, old
-        text = 'Delta %s (new - baseline)' % late
-        if late != old:
-            text = '%s (new) - %s (baseline)' % (late, old)
-        if info.GetArrayInformation('Vector').GetComponentRange(0)[0]:
-            text += ', ' + COMPONENTS[setting('Component')]
-        base, new = labels[::-1] if setting('SwapRuns') else labels
-        legend.Title = text
-        legend.ComponentTitle = ''
-        words = 'New (magenta outline): %s\nBaseline (green outline): %s' % (new, base)
-        if key.Text != words:
-            key.Text = words
+            names.reverse()
+            base, new = new, base
+        legend.Title = ('Delta %s (new - baseline)' % names[1] if names[0] == names[1]
+                        else '%s (new) - %s (baseline)' % (names[1], names[0]))
+        if field_range(plot, 'Vector')[0]:
+            legend.Title += ', ' + COMPONENTS[setting('Component')]
+        key.Text = 'New (magenta outline): %s\nBaseline (green outline): %s' % (new, base)
 
     refresh()
     plot.SMProxy.AddObserver('UpdateEvent', refresh)
@@ -774,9 +666,8 @@ def follow_settings(view, plot, shown, key, labels):
 
 def aim_camera(view, plot):
     """Look at the car from behind, above and to its right. Dragging rotates."""
-    car = OutputPort(plot, 3).GetDataInformation()
-    b = (car if car.GetNumberOfPoints() else plot.GetDataInformation()).GetBounds()
-    middle = [(b[2 * i] + b[2 * i + 1]) / 2 for i in range(3)]
+    b = car_bounds(plot) or plot.GetDataInformation().GetBounds()
+    middle = center(b)
     size = max(b[2 * i + 1] - b[2 * i] for i in range(3))
     offset = (FLOW_X * 1.8, FLOW_X * 1.1, 0.9)
     view.CameraFocalPoint = middle
@@ -793,7 +684,6 @@ def show_plot(plot, labels):
     if GetLayout(view) is not None:
         GetLayout(view).RemoveView(view)
     layout.AssignView(0, view)
-    view.InteractionMode = '3D'
 
     shown = Show(OutputPort(plot, 0), view)
     shown.Representation = 'Surface'
@@ -809,13 +699,6 @@ def show_plot(plot, labels):
         line.Ambient, line.Diffuse = 1.0, 0.0
         line.LineWidth = width
 
-    if OutputPort(plot, 3).GetDataInformation().GetNumberOfPoints():
-        car = Show(OutputPort(plot, 3), view)
-        car.Representation = 'Surface'
-        ColorBy(car, ('POINTS', ''))
-        car.AmbientColor = car.DiffuseColor = [0.7, 0.72, 0.75]
-        car.Opacity = 0.3
-
     key = Text(registrationName='Slice delta key')
     words = Show(key, view)
     words.WindowLocation = 'Upper Left Corner'
@@ -824,7 +707,7 @@ def show_plot(plot, labels):
     follow_settings(view, plot, shown, key, labels)
 
     aim_camera(view, plot)
-    Render(view)
+    Render(view)                           # before the plane shows, or it resets the camera
     return view
 
 
@@ -832,15 +715,12 @@ def main():
     load_filter()
     runs, labels = pick_runs()
     print('Baseline: %s\nNew: %s' % tuple(labels))
-    check_time(runs)
+    check_time()
     plot = make_plot(runs)
     view = show_plot(plot, labels)
     SetActiveView(view)                    # brings its layout to the front
     SetActiveSource(plot)                  # so the plane and settings are on screen
-    show = getattr(paraview.simple, 'ShowInteractiveWidgets',
-                   getattr(paraview.simple, 'Show3DWidgets', None))
-    if show:                               # turns on Show Plane
-        show(plot)
+    ShowInteractiveWidgets(plot)           # turns on Show Plane
     Render(view)
 
 

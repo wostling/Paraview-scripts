@@ -15,15 +15,15 @@
 #                      The two names may differ.
 #        Component     for vectors such as velocity: Magnitude, X, Y or Z
 #        Swap Runs     subtract the other way round
-#        Margin        how far past the car the slice reaches, in mesh units. There
-#                      is one extra car length behind the car, for the wake.
 #        Resolution    sample points along the longer side of the slice. Higher is
 #                      sharper and slower.
 #        Colormap, Custom Color Range   set a range to compare several slices.
 #                      Otherwise the colors rescale for each slice.
 #
 #   The plot shows new minus baseline at the same point in space. Points inside
-#   either car are blank. Outlines show both cars where the plane cuts them.
+#   either car are blank. The slice covers the area around the car (MARGIN below),
+#   plus one car length behind it for the wake. Outlines show both cars where the
+#   plane cuts them.
 #   The arrays "Baseline" and "New" on the slice hold each run's own values.
 #   Messages are printed to View > Output Messages (or the Python Shell).
 #   Before loading a saved state file that uses this plot, run this macro once so
@@ -50,6 +50,7 @@ from paraview.simple import *
 BASELINE_ARRAY = 'pressure'        # starting choices. If a run lacks the array, the
 NEW_ARRAY = 'pressure'             # first one in its list is used.
 COMPONENT = 'Magnitude'            # for vectors: 'Magnitude', 'X', 'Y' or 'Z'
+MARGIN = 0.4                       # how far past the car the slice reaches, mesh units
 COLORMAP = 'Cool to Warm'          # one of the names in COLORMAPS below
 
 FLOW_X = 1                         # +1: air flows toward +X (nose points to -X)
@@ -349,7 +350,7 @@ def named(data, name):
     return array
 
 
-# The Properties panel, from top to bottom. The last one is set by the macro.
+# The Properties panel, from top to bottom. The last two are set by the macro.
 PANEL = """
         <StringVectorProperty name="BaselineArray" label="Baseline Array"
                               command="SetBaselineArray"
@@ -386,11 +387,6 @@ PANEL = """
           <Property function="Normal" name="Normal"/>
           <Property function="Input" name="Input"/>
         </PropertyGroup>
-        <DoubleVectorProperty name="Margin" label="Margin" command="SetMargin"
-                              number_of_elements="1" default_values="0.4">
-          <DoubleRangeDomain name="range" min="0" max="3"/>
-          <Documentation>How far past the car the slice reaches, in mesh units.</Documentation>
-        </DoubleVectorProperty>
         <IntVectorProperty name="Resolution" label="Resolution" command="SetResolution"
                               number_of_elements="1" default_values="800">
           <IntRangeDomain name="range" min="100" max="3000"/>
@@ -411,12 +407,15 @@ PANEL = """
                               command="SetCustomColorRange"
                               number_of_elements="2" default_values="-1 1">
         </DoubleVectorProperty>
+        <DoubleVectorProperty name="Margin" command="SetMargin" number_of_elements="1"
+                              default_values="0.4" panel_visibility="never">
+        </DoubleVectorProperty>
         <IntVectorProperty name="FlowX" label="FlowX" command="SetFlowX"
                               number_of_elements="1" default_values="1" panel_visibility="never">
         </IntVectorProperty>"""
 
 
-@smproxy.filter(name='SliceArrayDelta', label='Slice Array Delta')
+@smproxy.filter(name='SliceRunDelta', label='Slice Run Delta')
 @smproperty.xml(PANEL)
 @smproperty.xml("""
     <OutputPort name="Slice" index="0"/>
@@ -429,7 +428,7 @@ PANEL = """
 @smproperty.input(name='Input', port_index=0)
 @smdomain.datatype(dataTypes=['vtkDataSet', 'vtkCompositeDataSet'],
                    composite_data_supported=True)
-class SliceArrayDelta(VTKPythonAlgorithmBase):
+class SliceRunDelta(VTKPythonAlgorithmBase):
     def __init__(self):
         super().__init__(nInputPorts=2, nOutputPorts=4, outputType='vtkPolyData')
         self.origin, self.normal = (0.0, 0.0, 0.0), (1.0, 0.0, 0.0)
@@ -621,7 +620,7 @@ def menu(names):
 
 
 def load_filter():
-    if not hasattr(paraview.simple, 'SliceArrayDelta'):
+    if not hasattr(paraview.simple, 'SliceRunDelta'):
         code = FILTER_PLUGIN.replace('COMPONENT_ENTRIES', menu(COMPONENTS))
         code = code.replace('COLORMAP_ENTRIES', menu(COLORMAPS))
         path = os.path.join(tempfile.mkdtemp(prefix='paraview_'), 'slice_delta_filter.py')
@@ -687,14 +686,14 @@ def check_time(runs):
 
 
 def make_plot(runs):
-    plot = paraview.simple.SliceArrayDelta(registrationName='Slice delta', Input=runs[0],
-                                           NewRun=runs[1])
+    plot = paraview.simple.SliceRunDelta(registrationName='Slice delta', Input=runs[0],
+                                         NewRun=runs[1])
     for name, wanted in (('BaselineArray', BASELINE_ARRAY), ('NewArray', NEW_ARRAY)):
         if wanted in plot.GetProperty(name).GetAvailable():
             setattr(plot, name, wanted)
     plot.Component = COMPONENT
     plot.Colormap = COLORMAP
-    plot.FlowX = FLOW_X
+    plot.Margin, plot.FlowX = MARGIN, FLOW_X
     b = runs[0].GetDataInformation().GetBounds()
     plot.Origin = [(b[2 * i] + b[2 * i + 1]) / 2 for i in range(3)]
     plot.UpdatePipeline()

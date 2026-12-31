@@ -207,7 +207,7 @@ def split(data):
     if missing:
         raise RuntimeError('No block is called: %s. The blocks are: %s. Select the whole result, '
                            'or set PARTS at the top of the macro.'
-                           % (', '.join(missing), ', '.join(name for name, _ in blocks)))
+                           % (', '.join(missing), ', '.join(name.strip() for name, _ in blocks)))
     return parts, [block for _, block in blocks if dimension(block) == 3]
 
 

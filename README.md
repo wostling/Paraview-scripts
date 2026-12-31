@@ -8,3 +8,4 @@ hopefully they still work
 - `Lift_drag_car_updated_mirrored.py`: Draws lift and drag bins above the car, lined up with its parts, along X or Y.
 - `slice_delta.py`: Plots the difference in any array between two runs on a movable slice plane.
 - `slice_animation.py`: plotter of slice planes, halp i dont know how to code
+- `aero_results.py`: Writes ClA, CdA, aero balance and per-part forces of a run to an `aero_results` folder, with an optional front wing shear image and Cpt, velocity and pressure slice videos. 1.53 wheelbase, change it at the top of the file if needed.

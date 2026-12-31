@@ -7,6 +7,7 @@
 #   3. For the pictures, click "Aero results" in the Pipeline Browser, tick what you
 #      want in the Properties panel, click Apply, then click Write Results:
 #        Front Wing Image     wall shear stress with LIC lines, from above and below
+#        Car Cp Images        pressure coefficient on the car, from five sides
 #        Cpt Animation        total pressure coefficient on a plane moving along X
 #        Velocity Animation   the same for the velocity magnitude
 #        Pressure Animation   the same for the pressure
@@ -30,6 +31,7 @@
 #   moment         = sum of (position - front axle) x force. +My is nose up.
 #   aero balance   = front downforce / total downforce, where the
 #                    rear downforce = pitch moment / wheelbase
+#   Cp             = pressure / (0.5 rho V^2), with gauge pressure
 #   Cpt            = (pressure + 0.5 rho v^2) / (0.5 rho V^2), with gauge pressure
 #   Only half the car is simulated, so forces, moments and coefficients are given both
 #   doubled, for the full car, and as simulated (see HALF_CAR).
@@ -55,7 +57,7 @@ from vtkmodules.vtkCommonCore import vtkIdTypeArray, vtkPoints
 from vtkmodules.vtkCommonDataModel import (vtkCellArray, vtkCellTypes, vtkCompositeDataSet,
                                            vtkGenericCell, vtkPlane, vtkPolyData)
 from vtkmodules.vtkFiltersCore import (vtkAppendPolyData, vtkCellDataToPointData,
-                                       vtkClipPolyData, vtkTriangleFilter)
+                                       vtkClipPolyData, vtkPolyDataNormals, vtkTriangleFilter)
 from vtkmodules.vtkFiltersGeometry import vtkDataSetSurfaceFilter
 from vtkmodules.util.numpy_support import vtk_to_numpy, numpy_to_vtk, numpy_to_vtkIdTypeArray
 
@@ -80,6 +82,7 @@ HALF_CAR = True                    # writes the values doubled as well as undoub
 
 # Color range and colormap of each picture. High values are red in all of these.
 SHEAR_COLORS = (0.0, 0.3), 'Turbo'
+CP_COLORS = (-1.5, 0.5), 'Turbo'
 CPT_COLORS = (-0.5, 1.0), 'Turbo'
 VELOCITY_COLORS = (0.0, 25.0), 'Turbo'
 PRESSURE_COLORS = (-300.0, 300.0), 'Cool to Warm'
@@ -109,8 +112,10 @@ CHECKBOX = """
                            number_of_elements="1" default_values="0">
           <BooleanDomain name="bool"/>
         </IntVectorProperty>"""
-OUTPUTS = ['FrontWingImage', 'CptAnimation', 'VelocityAnimation', 'PressureAnimation']
-LABELS = ['Front Wing Image', 'Cpt Animation', 'Velocity Animation', 'Pressure Animation']
+OUTPUTS = ['FrontWingImage', 'CarCpImages', 'CptAnimation', 'VelocityAnimation',
+           'PressureAnimation']
+LABELS = ['Front Wing Image', 'Car Cp Images', 'Cpt Animation', 'Velocity Animation',
+          'Pressure Animation']
 PANEL = ''.join(CHECKBOX % (name, label, name) for name, label in zip(OUTPUTS, LABELS)) + """
         <DoubleVectorProperty name="FreestreamSpeed" label="Freestream Speed"
                               command="SetFreestreamSpeed"
@@ -142,14 +147,15 @@ def setter(name):
 class AeroResults(VTKPythonAlgorithmBase):
     def __init__(self):
         super().__init__(nInputPorts=1, nOutputPorts=1, outputType='vtkTable')
-        self.image = self.cpt = self.velocity = self.pressure = 0
+        self.image = self.cp = self.cpt = self.velocity = self.pressure = 0
         self.speed, self.folder, self.case = 0.0, '', ''
 
     def FillInputPortInformation(self, port, info):
         info.Set(self.INPUT_REQUIRED_DATA_TYPE(), 'vtkDataObject')
         return 1
 
-    SetFrontWingImage, SetCptAnimation = setter('image'), setter('cpt')
+    SetFrontWingImage, SetCarCpImages = setter('image'), setter('cp')
+    SetCptAnimation = setter('cpt')
     SetVelocityAnimation, SetPressureAnimation = setter('velocity'), setter('pressure')
     SetFreestreamSpeed, SetOutputFolder = setter('speed'), setter('folder')
     SetCaseName = setter('case')
@@ -692,6 +698,21 @@ class Canvas:
         self.view.CameraViewUp = list(up)
         self.view.CameraParallelScale = scale
 
+    def save(self, name, low, high, eye, up):
+        """Saves an image of the box from low to high, seen from the direction of eye."""
+        eye = np.array(eye, float) / np.linalg.norm(eye)
+        across = np.cross(up, eye)
+        across /= np.linalg.norm(across)
+        up = np.cross(eye, across)
+        corners = np.array([[x, y, z] for x in (low[0], high[0]) for y in (low[1], high[1])
+                            for z in (low[2], high[2])])
+        width, height = (np.ptp(corners @ axis) for axis in (across, up))
+        half = 0.5 * max(height / 0.78, width / 0.94 * IMAGE_SIZE[1] / IMAGE_SIZE[0])
+        self.look((low + high) / 2 - 0.07 * half * up, eye, up, half)
+        self.picture()                              # the first LIC picture can be coarse
+        SaveScreenshot(name, self.view, ImageResolution=IMAGE_SIZE)
+        print('Saved ' + name)
+
     def picture(self):
         return self.view.SMProxy.CaptureWindow(1)   # this also renders
 
@@ -891,8 +912,6 @@ def draw_front_wing(parts, path):
         array.SetName(name)
         wing.GetPointData().AddArray(array)
     low, high = np.reshape(wing.GetBounds(), (3, 2)).T
-    corners = np.array([[x, y, z] for x in (low[0], high[0]) for y in (low[1], high[1])
-                        for z in (low[2], high[2])])
     with Canvas([n // 2 for n in IMAGE_SIZE]) as canvas:
         shown = Show(canvas.data(wing), canvas.view)
         if 'Surface LIC' not in shown.GetProperty('Representation').Available:
@@ -910,19 +929,54 @@ def draw_front_wing(parts, path):
         label = canvas.label()
         for side, height in (('above', 1.0), ('below', -1.0)):
             # From slightly ahead of the wing and a little outboard
-            eye = np.array([-0.35, 0.05 * np.sign(low[1] + high[1]), height])
-            eye /= np.linalg.norm(eye)
-            across = np.cross([0, 0, 1], eye)
-            across /= np.linalg.norm(across)
-            up = np.cross(eye, across)
-            spread = [np.ptp(corners @ axis) for axis in (across, up)]
-            half = 0.5 * max(spread[1] / 0.78, spread[0] / 0.94 * IMAGE_SIZE[1] / IMAGE_SIZE[0])
-            canvas.look((low + high) / 2 - 0.07 * half * up, eye, up, half)
+            eye = [-0.35, 0.05 * np.sign(low[1] + high[1]), height]
             label.Text = 'Front wing from ' + side
-            name = path('front_wing_shear_%s.png' % side)
-            canvas.picture()                        # the first LIC picture can be coarse
-            SaveScreenshot(name, canvas.view, ImageResolution=IMAGE_SIZE)
-            print('Saved ' + name)
+            canvas.save(path('front_wing_shear_%s.png' % side), low, high, eye, (0, 0, 1))
+
+
+def draw_car(parts, speed, path):
+    """Cp on the whole car, from five sides. A half car is mirrored."""
+    blocks = [block for blocks in parts.values() for block in blocks]
+    pressure = array_name(blocks, PRESSURE_ARRAY, 'car surfaces')
+    joined, normals = vtkAppendPolyData(), vtkPolyDataNormals()
+    for block in blocks:
+        poly = with_point_data(surface(block), [pressure])
+        xyz = vtk_to_numpy(poly.GetPoints().GetData())
+        cp = vtk_to_numpy(poly.GetPointData().GetArray(pressure)) / (0.5 * DENSITY * speed ** 2)
+        for side in (1, -1) if HALF_CAR else (1,):
+            points, copy = vtkPoints(), vtkPolyData()
+            points.SetData(numpy_to_vtk(np.ascontiguousarray(xyz * [1, side, 1], np.float32),
+                                        deep=1))
+            copy.SetPoints(points)
+            copy.SetPolys(poly.GetPolys())
+            array = numpy_to_vtk(np.ascontiguousarray(cp, np.float32), deep=1)
+            array.SetName('Aero Cp')
+            copy.GetPointData().AddArray(array)
+            joined.AddInputData(copy)
+    # Smooth shading that keeps the sharp edges
+    normals.SetInputConnection(joined.GetOutputPort())
+    normals.ConsistencyOff()
+    normals.Update()
+    car = normals.GetOutput()
+    low, high = np.reshape(car.GetBounds(), (3, 2)).T
+    with Canvas([n // 2 for n in IMAGE_SIZE]) as canvas:
+        shown = Show(canvas.data(car), canvas.view)
+        shown.Representation = 'Surface'
+        # Some shading shows the car's shape. It darkens surfaces seen at an angle.
+        shown.Ambient, shown.Diffuse, shown.Specular = 0.6, 0.4, 0.0
+        colors, legend = canvas.colors('Aero Cp', 'Cp', *CP_COLORS)
+        shown.ColorArrayName, shown.LookupTable = ['POINTS', 'Aero Cp'], colors
+        # The automatic numbers crowd the ends of this range
+        legend.UseCustomLabels = 1
+        legend.CustomLabels = list(np.linspace(*CP_COLORS[0], 5)[1:-1])
+        legend.Visibility = 1
+        label = canvas.label()
+        # The nose is on the left from the side, from above and from below
+        for side, eye, up in (('front', (-1, 0, 0), (0, 0, 1)), ('back', (1, 0, 0), (0, 0, 1)),
+                              ('top', (0, 0, 1), (0, 1, 0)), ('bottom', (0, 0, -1), (0, -1, 0)),
+                              ('side', (0, -1, 0), (0, 0, 1))):
+            label.Text = 'Cp, ' + side
+            canvas.save(path('car_Cp_%s.png' % side), low, high, eye, up)
 
 
 # --------------------------------------------------------------------- macro ---
@@ -941,6 +995,8 @@ def write(settings):
     parts, volumes = split(data)
     if settings.image:
         draw_front_wing(parts, path)
+    if settings.cp:
+        draw_car(parts, freestream(volumes, settings.speed)[0], path)
     wanted = [name for name, ticked in (('Cpt', settings.cpt), ('Velocity', settings.velocity),
                                         ('Pressure', settings.pressure)) if ticked]
     if wanted:
@@ -991,6 +1047,10 @@ def main():
         GetAnimationScene().GoToLast()
         print('The file holds %d time steps. Using the last one.' % len(steps))
     settings = paraview.simple.AeroResults(registrationName='Aero results', Input=result)
+    if not settings.SMProxy.GetProperty('CarCpImages'):
+        Delete(settings)
+        raise RuntimeError('ParaView is still using an older version of this macro. Restart '
+                           'ParaView, then run it again.')
     settings.OutputFolder = os.path.join(os.path.dirname(os.path.abspath(file)), 'aero_results')
     settings.CaseName = os.path.splitext(os.path.basename(file))[0]
     settings.UpdatePipeline()

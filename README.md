@@ -7,4 +7,4 @@ hopefully they still work
 - `downforce_surface_3d.py`: Plots downforce, lift or drag as a 3D surface above the car.
 - `Lift_drag_car_updated_mirrored.py`: Draws lift and drag bins above the car, lined up with its parts, along X or Y.
 - `slice_delta.py`: Plots the difference in any array between two runs on a movable slice plane.
-- 'slice_animation.py': plotter of slice planes, halp i dont know how to code
+- `slice_animation.py`: plotter of slice planes, halp i dont know how to code

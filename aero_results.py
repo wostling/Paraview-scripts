@@ -31,7 +31,8 @@
 #   aero balance   = front downforce / total downforce, where the
 #                    rear downforce = pitch moment / wheelbase
 #   Cpt            = (pressure + 0.5 rho v^2) / (0.5 rho V^2), with gauge pressure
-#   If only half the car was simulated, the numbers are doubled to give the whole car.
+#   Only half the car is simulated, so forces, moments and coefficients are given both
+#   doubled, for the full car, and as simulated (see HALF_CAR).
 #   The full car is the sum of the five parts in PARTS below.
 #
 # Writing videos: ParaView can only write mp4 itself on Windows. On Linux and macOS this
@@ -74,7 +75,8 @@ VELOCITY_ARRAY = 'velocity'
 WHEELBASE = 1.53                   # front to rear axle, in meters
 FRONT_AXLE = [0.0, 0.0, 0.0]       # on the ground, below the front axle
 DENSITY = 1.225                    # kg/m^3
-HALF_CAR = None                    # True or False. None checks if the car stops at Y = 0.
+HALF_CAR = True                    # writes the values doubled as well as undoubled.
+                                   # Set to False if both sides were simulated.
 
 # Color range and colormap of each picture. High values are red in all of these.
 SHEAR_COLORS = (0.0, 0.3), 'Turbo'
@@ -321,44 +323,44 @@ def report(data, typed_speed, case):
     results = {part: integrate(blocks, *names) for part, blocks in parts.items()}
     simulated = sum(force for force, _ in results.values())
 
-    low, high = car_box(parts)
-    half = HALF_CAR
-    if half is None:
-        half = bool(min(abs(low[1]), abs(high[1])) < 0.02 * (high[1] - low[1]))
-    copies = 2 if half else 1
     dynamic = 0.5 * DENSITY * speed ** 2
-
-    def row(name, force, moment):
-        return '%-12s %9.3f %9.3f %14.2f' % (name, copies * force[2] / dynamic,
-                                             copies * force[0] / dynamic, copies * moment[1])
-
-    moment = sum(moment for _, moment in results.values())
+    results['Total'] = simulated, sum(moment for _, moment in results.values())
     if simulated[2] < 0:
-        balance = '%.1f %% front' % (100 * (1 + moment[1] / WHEELBASE / simulated[2]))
+        rear = results['Total'][1][1] / WHEELBASE
+        balance = '%.1f %% front' % (100 * (1 + rear / simulated[2]))
     else:
         balance = 'not defined, there is no net downforce'
+
+    def table(title, copies):
+        rows = [title,
+                'ClA            %9.3f m^2' % (copies * simulated[2] / dynamic),
+                'CdA            %9.3f m^2' % (copies * simulated[0] / dynamic),
+                'Downforce      %9.1f N' % (-copies * simulated[2]),
+                'Drag           %9.1f N' % (copies * simulated[0]),
+                'Aero balance   ' + balance,
+                '',
+                '%-12s %9s %9s %13s %8s %14s' % ('PART', 'ClA [m^2]', 'CdA [m^2]',
+                                                 'Downforce [N]', 'Drag [N]', 'Moment_y [N m]')]
+        for part, (force, moment) in results.items():
+            rows.append('%-12s %9.3f %9.3f %13.1f %8.1f %14.2f' % (
+                part, copies * force[2] / dynamic, copies * force[0] / dynamic,
+                -copies * force[2], copies * force[0], copies * moment[1]))
+        return rows + ['']
+
+    if HALF_CAR:
+        tables = table('FULL CAR (doubled)', 2) + table('HALF CAR (as simulated)', 1)
+    else:
+        tables = table('FULL CAR', 1)
     return '\n'.join([
         'Aero results: ' + case,
         '',
         'Freestream speed   %.4g m/s (%s)' % (speed, origin),
         'Air density        %.4g kg/m^3' % DENSITY,
         'Wheelbase          %.4g m' % WHEELBASE,
-        'Simulated          ' + ('half car. The table is doubled to give both sides.' if half
-                                 else 'whole car'),
         '',
-        'FULL CAR',
-        'ClA            %9.3f m^2' % (copies * simulated[2] / dynamic),
-        'CdA            %9.3f m^2' % (copies * simulated[0] / dynamic),
-        'Aero balance   ' + balance,
-        '',
-        '%-12s %9s %9s %14s' % ('PART', 'ClA [m^2]', 'CdA [m^2]', 'Moment_y [N m]'),
-        *[row(part, *result) for part, result in results.items()],
-        row('Total', simulated, moment),
-        '',
+        *tables,
         'Negative ClA is downforce. Moment_y is about the ground below the front axle,',
         'and positive is nose up.',
-        'To compare with AcuSolve, before any doubling: downforce %.1f N, drag %.1f N.'
-        % (-simulated[2], simulated[0]),
         ''])
 
 
